@@ -9,7 +9,7 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
-use crate::library::Wallpaper;
+use crate::library::{Wallpaper, normalized};
 
 const ICON: &[u8] = include_bytes!("../assets/tray.png");
 pub const WM_TRAY: u32 = WM_APP + 1;
@@ -70,12 +70,13 @@ pub fn menu(
     const AUTOSTART: usize = 3;
     const QUIT: usize = 4;
     const FIRST: usize = 100;
+    let current = current.map(normalized);
     let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
     // SAFETY: the menu is created and destroyed here; texts live through the calls.
     let picked = unsafe {
         let menu = CreatePopupMenu().ok()?;
         for (i, w) in list.iter().enumerate() {
-            let on = current == Some(w.video.as_path());
+            let on = current == Some(normalized(&w.video));
             // A single & would mark a keyboard shortcut.
             let title = HSTRING::from(w.title.replace('&', "&&"));
             let _ = AppendMenuW(menu, MF_STRING | check(on), FIRST + i, &title);
@@ -119,7 +120,7 @@ pub fn menu(
     }
 }
 
-fn autostart() -> bool {
+pub fn autostart() -> bool {
     // SAFETY: only asks whether the value exists.
     unsafe {
         RegGetValueW(
@@ -136,32 +137,42 @@ fn autostart() -> bool {
 }
 
 pub fn toggle_autostart() {
-    // SAFETY: the value is null-terminated UTF-16 and lives through the call.
-    unsafe {
-        if autostart() {
-            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME);
-        } else if let Ok(exe) = std::env::current_exe() {
-            let line: Vec<u16> = format!("\"{}\"\0", exe.display()).encode_utf16().collect();
-            let _ = RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                RUN_KEY,
-                RUN_NAME,
-                REG_SZ.0,
-                Some(line.as_ptr().cast()),
-                (line.len() * 2) as u32,
-            );
-        }
+    if autostart() {
+        set_autostart(None);
+    } else if let Ok(exe) = std::env::current_exe() {
+        set_autostart(Some(&exe));
     }
 }
 
-/// The file dialog. It loads half of Explorer, so it runs in a child process.
-pub fn pick_file() -> Option<PathBuf> {
+/// Starts `exe` with Windows from now on, or nothing.
+pub fn set_autostart(exe: Option<&Path>) {
+    // SAFETY: the value is null-terminated UTF-16 and lives through the call.
+    unsafe {
+        let Some(exe) = exe else {
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME);
+            return;
+        };
+        let line: Vec<u16> = format!("\"{}\"\0", exe.display()).encode_utf16().collect();
+        let _ = RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            RUN_KEY,
+            RUN_NAME,
+            REG_SZ.0,
+            Some(line.as_ptr().cast()),
+            (line.len() * 2) as u32,
+        );
+    }
+}
+
+/// The file dialog. It loads half of Explorer, so the player runs it in a child process.
+pub fn pick_file(owner: Option<HWND>) -> Option<PathBuf> {
     let filter: Vec<u16> = "Videos\0*.mp4;*.m4v;*.mov;*.mkv;*.webm;*.avi;*.wmv\0\0"
         .encode_utf16()
         .collect();
     let mut file = [0u16; 1024];
     let mut dialog = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner.unwrap_or_default(),
         lpstrFilter: PCWSTR(filter.as_ptr()),
         lpstrFile: PWSTR(file.as_mut_ptr()),
         nMaxFile: file.len() as u32,

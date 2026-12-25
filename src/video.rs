@@ -173,8 +173,7 @@ pub fn cached_path(source: &Path, monitors: &[Rect]) -> Option<PathBuf> {
     // Only the largest width and height decide the picture size, see `target_size`.
     let width = monitors.iter().map(|m| m.w).max().unwrap_or(0);
     let height = monitors.iter().map(|m| m.h).max().unwrap_or(0);
-    // Steam reports its folder with forward slashes; the same file must get the same name.
-    let source = source.to_string_lossy().to_lowercase().replace('/', "\\");
+    let source = crate::library::normalized(source);
     let key = format!("{source}|{}|{changed}|[({width}, {height})]", meta.len());
     // FNV-1a: stable across program versions, unlike the hasher in std.
     let hash = key.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {

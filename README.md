@@ -1,21 +1,34 @@
 # frame-lite
 
 Plays video wallpapers behind the desktop icons, using as little CPU and RAM as possible.
-A replacement for Wallpaper Engine if all you want is your video wallpaper. One file, 0.4 MB.
+A replacement for Wallpaper Engine if all you want is your video wallpaper. One file, 0.5 MB.
 
-## Usage
+## Install
 
-Download `frame-lite.exe` from the [latest release](https://github.com/StrongeGurke/frame-lite/releases/latest),
-start it and pick a wallpaper from the tray icon. The list shows all video wallpapers from your Steam
-Workshop; "Open video file…" takes any other file. Pause, "Start with Windows" and Quit are there too.
+1. **[Download frame-lite-setup.exe](https://github.com/StrongeGurke/frame-lite/releases/latest/download/frame-lite-setup.exe)** and open it.
+2. Choose a wallpaper: one of your Wallpaper Engine videos or any video file.
+3. Click Install. A few seconds later it is playing.
 
-The program is not code-signed, so Windows SmartScreen may warn about it.
+No administrator rights needed. The program is not code-signed, so Windows may show "Windows protected
+your PC". In that case click **More info**, then **Run anyway**.
+
+**Update:** download and open the new setup; your settings are kept.
+**Uninstall:** Windows Settings → Apps → Installed apps → frame-lite. Nothing is left behind.
+
+## Use
+
+Click the orange icon next to the clock (Windows may hide it behind the small ^ arrow) or open
+frame-lite from the Start menu. There you can change the wallpaper, pause it, switch "Start with
+Windows" on or off, and quit.
+
+For scripts, `%LOCALAPPDATA%\Programs\frame-lite\frame-lite.exe` also understands:
 
 | Command | Effect |
 | --- | --- |
 | `frame-lite.exe "<video or Workshop folder>"` | Set the wallpaper, even while frame-lite is running |
 | `frame-lite.exe --status` | State and last error |
 | `frame-lite.exe --quit` | Quit |
+| `frame-lite.exe --uninstall --quiet` | Uninstall without asking |
 
 The first time you use a video, it is prepared for a few seconds. The original is left untouched. The
 prepared version is stored in `%LOCALAPPDATA%\frame-lite\cache` (up to 1 GB, the oldest go first) and
@@ -60,6 +73,8 @@ Only needs [rustup](https://rustup.rs), no Visual Studio:
 ```powershell
 cargo build --release
 ```
+
+The setup is the same program: renamed to `frame-lite-setup.exe`, it starts the wizard.
 
 ## License
 

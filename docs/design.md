@@ -24,6 +24,10 @@
    runs out.
 5. All monitors covered, locked or off: pause at once, release the GPU after 5 s.
 6. Dialogs and conversion run in short-lived child processes, so their memory does not linger.
+7. Program and setup are one file. If its name contains "setup", it runs the wizard (`setup.rs`) and
+   copies itself to `%LOCALAPPDATA%\Programs\frame-lite`. The wallpaper is prepared before anything is
+   installed, so an unplayable video changes nothing. `build.rs` writes icon, version info and manifest
+   without needing a resource compiler.
 
 ## Measuring and testing
 
@@ -32,4 +36,4 @@
 - Good measurements do not prove there is a picture: without `SetSourceRect` everything ran without
   errors and showed black.
 
-**Not in 0.1:** scene, web and application wallpapers, sound, different wallpapers per monitor, playlists.
+**Not included yet:** scene, web and application wallpapers, sound, different wallpapers per monitor, playlists.

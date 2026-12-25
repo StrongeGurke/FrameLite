@@ -6,6 +6,7 @@ mod frames;
 mod library;
 mod optimize;
 mod player;
+mod setup;
 mod tray;
 mod video;
 
@@ -46,6 +47,8 @@ const CONVERTER_CHECK: Duration = Duration::from_millis(250);
 const WM_RELOAD: u32 = WM_APP + 2;
 /// Answers with the state as bits, for `--status`.
 const WM_STATUS: u32 = WM_APP + 3;
+/// The Start menu entry opens the same menu as the tray icon.
+const WM_MENU: u32 = WM_APP + 4;
 const MENU_TIMER: usize = 1;
 
 // The window procedure and hooks only set these flags; the work happens in `App::tick`.
@@ -143,9 +146,8 @@ impl App {
     }
 
     fn stop_converter(&mut self) {
-        if let Some(mut child) = self.converter.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Some(child) = self.converter.take() {
+            library::cancel_conversion(child);
         }
     }
 
@@ -376,6 +378,7 @@ fn create_window(class: PCWSTR, ex: WINDOW_EX_STYLE) -> Result<HWND> {
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         tray::WM_TRAY if matches!(lp.0 as u32, WM_RBUTTONUP | WM_LBUTTONUP) => show_menu(hwnd),
+        WM_MENU => show_menu(hwnd),
         WM_STATUS => {
             let bits = APP.with(|app| {
                 app.try_borrow()
@@ -492,6 +495,8 @@ fn select(path: &Path) -> bool {
 fn notify_running(msg: u32) -> bool {
     // SAFETY: finds and messages the control window of the running instance.
     unsafe {
+        // Otherwise its menu could not come to the foreground.
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
         FindWindowW(w!("frame-lite-control"), None)
             .and_then(|w| PostMessageW(Some(w), msg, WPARAM(0), LPARAM(0)))
             .is_ok()
@@ -544,10 +549,20 @@ fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
+    let mut menu = false;
     match args.first().and_then(|a| a.to_str()) {
+        None if std::env::current_exe().is_ok_and(|exe| setup::is_setup(&exe)) => {
+            setup::run();
+            return;
+        }
+        Some("--uninstall") => {
+            setup::uninstall(args.iter().any(|a| a.as_os_str() == "--quiet"));
+            return;
+        }
+        Some("--menu") => menu = true,
         Some("--optimize") => std::process::exit(optimize_command(&args[1..])),
         Some("--pick") => {
-            if let Some(path) = tray::pick_file()
+            if let Some(path) = tray::pick_file(None)
                 && select(&path)
             {
                 notify_running(WM_RELOAD);
@@ -565,10 +580,10 @@ fn main() {
         Some(_) if !select(&args[0]) => return,
         _ => {}
     }
-    if notify_running(WM_RELOAD) {
+    if notify_running(if menu { WM_MENU } else { WM_RELOAD }) {
         return;
     }
-    if let Err(e) = run() {
+    if let Err(e) = run(menu) {
         tray::error_box(&format!("frame-lite could not start:\n{e}"));
     }
 }
@@ -601,7 +616,7 @@ fn optimize_command(args: &[PathBuf]) -> i32 {
     }
 }
 
-fn run() -> Result<()> {
+fn run(menu: bool) -> Result<()> {
     start_media()?;
     let control = create_window(w!("frame-lite-control"), WS_EX_TOOLWINDOW)?;
     // SAFETY: all calls concern our own window or report events to this thread.
@@ -633,6 +648,9 @@ fn run() -> Result<()> {
     }
     tray::add_icon(control);
     APP.with(|app| *app.borrow_mut() = Some(App::new()));
+    if menu {
+        notify_running(WM_MENU);
+    }
 
     // SAFETY: the timer belongs to this loop and lives until the process ends.
     let timer = unsafe {

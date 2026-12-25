@@ -22,9 +22,28 @@ pub fn cache_dir() -> PathBuf {
     dir
 }
 
+/// Deletes settings and prepared videos when uninstalling.
+pub fn remove_data() {
+    for var in ["LOCALAPPDATA", "APPDATA"] {
+        let _ = fs::remove_dir_all(env_dir(var));
+    }
+}
+
 /// Deletes the oldest prepared videos until the cache fits the limit again. `keep` always stays.
 pub fn trim_cache(keep: &Path) {
     trim_dir(&cache_dir(), keep, CACHE_LIMIT);
+}
+
+/// Ends an unfinished conversion and deletes the half-written files it leaves behind.
+pub fn cancel_conversion(mut converter: std::process::Child) {
+    let _ = converter.kill();
+    let _ = converter.wait();
+    for entry in fs::read_dir(cache_dir()).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".tmp") || name.ends_with(".tmp.mp4") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn trim_dir(dir: &Path, keep: &Path, limit: u64) {
@@ -73,6 +92,12 @@ pub fn save_selection(path: &Path) -> std::io::Result<()> {
 pub struct Wallpaper {
     pub title: String,
     pub video: PathBuf,
+}
+
+/// The same file can arrive in different spellings: Steam reports its folder in lower case and with
+/// forward slashes. Only for comparing.
+pub fn normalized(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase().replace('/', "\\")
 }
 
 /// Resolves a video or a Wallpaper Engine folder to a playable file.
