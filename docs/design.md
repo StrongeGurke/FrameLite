@@ -22,7 +22,9 @@
    One `Present` per frame was the largest single cost, at 3.3 of 13 ms/s.
 4. Every picture has its own texture. Holding on to the decoder's textures blocks it once its supply
    runs out.
-5. All monitors covered, locked or off: pause at once, release the GPU after 5 s.
+5. All monitors covered, locked, off, or paused by the user: stop at once, release the GPU after 5 s.
+   What DirectComposition shows (`Stage`) outlives the player, so the last picture stays on screen
+   instead of the Windows wallpaper flashing up, and playback continues with the next frame.
 6. Dialogs and conversion run in short-lived child processes, so their memory does not linger.
 7. Program and setup are one file. If its name contains "setup", it runs the wizard (`setup.rs`) and
    copies itself to `%LOCALAPPDATA%\Programs\frame-lite`. The wallpaper is prepared before anything is
@@ -35,5 +37,36 @@
   values at this scale.
 - Good measurements do not prove there is a picture: without `SetSourceRect` everything ran without
   errors and showed black.
+
+## Smooth playback
+
+Version 0.2.0 stuttered now and then. The recorded display times showed why: decoding five frames takes
+under 4 ms, but the thread sometimes got its turn up to 70 ms late, while only one frame (42 ms) was
+waiting. Two changes fix that:
+
+- Two frames stay in reserve (83 ms).
+- The thread runs at `THREAD_PRIORITY_HIGHEST`. It works about 7 ms per second, so it takes nothing
+  away from others.
+
+With all processor cores busy, 0.2.0 skipped 55 of 570 frames; now it is 0 of 700.
+
+## Tried and rejected for the GPU
+
+- **NV12 pictures instead of RGB.** Saves about 40 MB of graphics memory and the color conversion, but
+  the Windows compositor then converts for every monitor and refresh, and works about twice as much
+  (GPU time x clock). Power draw was the same (22.4 W for the whole card, 18.8 W without wallpaper).
+- **HEVC or AV1.** Their decoders are Store extensions that not every PC has.
+- **Skipping repeated frames.** Real wallpapers have none.
+
+GPU times are only comparable at the same clock speed, so alternate between the versions and multiply
+by the clock.
+
+## Dark mode
+
+Dark by default; light mode is a check box in the setup and in the menu (`ui.rs`). Windows draws menus
+and classic controls dark only through unnamed functions of `uxtheme.dll` (133, 135, 136). If a future
+Windows drops them, menus become light again and nothing else breaks. Check boxes, list lines and message
+dialogs are drawn by frame-lite, because Windows has no dark version of them. High contrast always
+wins.
 
 **Not included yet:** scene, web and application wallpapers, sound, different wallpapers per monitor, playlists.

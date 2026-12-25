@@ -89,6 +89,19 @@ pub fn save_selection(path: &Path) -> std::io::Result<()> {
     fs::write(config_file(), path.to_string_lossy().as_bytes())
 }
 
+fn theme_file() -> PathBuf {
+    env_dir("APPDATA").join("theme.txt")
+}
+
+/// Dark unless light mode was chosen.
+pub fn load_dark_mode() -> bool {
+    !fs::read_to_string(theme_file()).is_ok_and(|text| text.trim() == "light")
+}
+
+pub fn save_dark_mode(on: bool) -> std::io::Result<()> {
+    fs::write(theme_file(), if on { "dark" } else { "light" })
+}
+
 pub struct Wallpaper {
     pub title: String,
     pub video: PathBuf,

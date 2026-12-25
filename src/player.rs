@@ -5,7 +5,7 @@
 
 use std::mem::ManuallyDrop;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{HANDLE, HWND, RECT};
@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::WindowsProgramming::QueryInterruptTimePrecise;
-use windows::core::{Error, IUnknown, Interface, Owned, Result};
+use windows::core::{Error, Interface, Owned, Result};
 
 use crate::desktop::{Monitor, Rect};
 use crate::frames::{Format, Frames};
@@ -26,9 +26,12 @@ use crate::video::{self, Gpu};
 
 /// How many frames are prepared in one go. Fewer wake-ups mean less CPU, but every picture takes
 /// up graphics memory.
-const BATCH: u32 = 6;
-/// One is on screen, one is in reserve and one is just being swapped.
-const PICTURES: u32 = BATCH + 3;
+const BATCH: u32 = 5;
+/// This many frames are still waiting when the next ones are prepared. They bridge the moments when
+/// the PC is busy.
+const RESERVE: u32 = 2;
+/// One more is on screen and one is just being swapped.
+const PICTURES: u32 = BATCH + RESERVE + 2;
 
 /// Every picture has its own texture. The decoder's do not work for this: it has a fixed supply
 /// and stalls when too many of them are held.
@@ -50,11 +53,9 @@ pub struct Player {
     enumerator: ID3D11VideoProcessorEnumerator,
     video_device: ID3D11VideoDevice,
     video_context: ID3D11VideoContext,
-    _target: IDCompositionTarget,
-    _composition: IDCompositionDevice,
     surface: IPresentationSurface,
     presenter: IPresentationManager,
-    _surface_handle: Owned<HANDLE>,
+    surface_handle: Owned<HANDLE>,
     _gpu: Gpu,
     frames: Frames,
     /// The next frame for the decoder.
@@ -73,12 +74,12 @@ fn clock() -> u64 {
 
 impl Player {
     /// `start` is the frame number to continue from.
-    pub fn new(path: &Path, hwnd: HWND, monitors: &[Monitor], start: u32) -> Result<Self> {
+    pub fn new(path: &Path, start: u32) -> Result<Self> {
         let frames = Frames::open(path)?;
+        let start = start.min(frames.count() - 1);
         let (width, height) = (frames.format.width, frames.format.height);
         let gpu = Gpu::new()?;
         let decoder = create_decoder(&gpu, frames.format)?;
-        let areas: Vec<Rect> = monitors.iter().map(|m| m.bounds).collect();
         // SAFETY: ordinary COM calls on live objects; all descriptions are complete.
         unsafe {
             let factory: IPresentationFactory = CreatePresentationFactory(&gpu.device)?;
@@ -179,14 +180,10 @@ impl Player {
                 });
             }
 
-            let composition: IDCompositionDevice =
-                DCompositionCreateDevice(&gpu.device.cast::<IDXGIDevice>()?)?;
-            let content = composition.CreateSurfaceFromHandle(*surface_handle)?;
-            let target = compose(&composition, hwnd, &content, (width, height), &areas)?;
             let input = MFCreateSample()?;
             let input_buffer = MFCreateMemoryBuffer(frames.largest())?;
             input.AddBuffer(&input_buffer)?;
-            Ok(Self {
+            let mut player = Self {
                 pictures,
                 decoder,
                 input,
@@ -196,17 +193,20 @@ impl Player {
                 enumerator,
                 video_device,
                 video_context,
-                _target: target,
-                _composition: composition,
                 surface,
                 presenter,
-                _surface_handle: surface_handle,
+                surface_handle,
                 _gpu: gpu,
-                feed: frames.key_before(start.min(frames.count() - 1)),
+                feed: frames.key_before(start),
                 frames,
                 queued: 0,
                 zero: clock(),
-            })
+            };
+            // Decoding can only begin at a key frame. What was already shown is not shown again.
+            while player.feed < start {
+                player.decode()?;
+            }
+            Ok(player)
         }
     }
 
@@ -215,12 +215,13 @@ impl Player {
         self.zero + u64::from(n) * 10_000_000_000 / u64::from(self.frames.format.millifps)
     }
 
-    /// When `advance` is needed again: while one frame is still in reserve.
-    pub fn due(&self) -> Instant {
-        let wait = self
-            .time_of(self.queued.saturating_sub(1))
-            .saturating_sub(clock());
-        Instant::now() + Duration::from_nanos(if self.queued == 0 { 0 } else { wait * 100 })
+    /// How long until `advance` is needed again: while there is still a reserve. Zero means now.
+    pub fn wait(&self) -> Duration {
+        if self.queued == 0 {
+            return Duration::ZERO;
+        }
+        let at = self.time_of(self.queued.saturating_sub(RESERVE));
+        Duration::from_nanos(at.saturating_sub(clock()) * 100)
     }
 
     pub fn position(&self) -> u32 {
@@ -228,7 +229,14 @@ impl Player {
     }
 
     /// After a pause, playback continues with the next frame without catching up.
-    pub fn restart_clock(&mut self) {
+    pub fn resume(&mut self) {
+        // After a very short one, frames are still waiting and simply go on.
+        if self.time_of(self.queued) < clock() {
+            self.restart_clock();
+        }
+    }
+
+    fn restart_clock(&mut self) {
         self.zero = clock();
         self.queued = 0;
     }
@@ -247,6 +255,10 @@ impl Player {
             }
             let sample = self.decode()?;
             self.draw(&sample, i)?;
+            if self.queued == 0 {
+                // Only now: the very first frame takes the decoder longer than it is on screen.
+                self.zero = clock();
+            }
             // SAFETY: ordinary COM calls; the picture is free and its drawing has been submitted.
             unsafe {
                 self.surface.SetBuffer(&self.pictures[i].buffer)?;
@@ -410,46 +422,71 @@ fn set_output(decoder: &IMFTransform) -> Result<()> {
     Ok(())
 }
 
-/// One picture per monitor: same content, but each monitor has its own position and crop.
-fn compose(
-    device: &IDCompositionDevice,
-    hwnd: HWND,
-    content: &IUnknown,
-    size: (u32, u32),
-    areas: &[Rect],
-) -> Result<IDCompositionTarget> {
-    let left = areas.iter().map(|a| a.x).min().unwrap_or(0);
-    let top = areas.iter().map(|a| a.y).min().unwrap_or(0);
-    // SAFETY: ordinary COM calls; the window belongs to this process.
-    unsafe {
-        let target = device.CreateTargetForHwnd(hwnd, true)?;
-        let root = device.CreateVisual()?;
-        for area in areas {
-            let frame = device.CreateVisual()?;
-            frame.SetOffsetX2((area.x - left) as f32)?;
-            frame.SetOffsetY2((area.y - top) as f32)?;
-            frame.SetClip2(&D2D_RECT_F {
-                left: 0.0,
-                top: 0.0,
-                right: area.w as f32,
-                bottom: area.h as f32,
-            })?;
-            let scale = video::cover(size.0, size.1, *area) as f32;
-            let image = device.CreateVisual()?;
-            image.SetContent(content)?;
-            image.SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR)?;
-            image.SetTransform2(&Matrix3x2 {
-                M11: scale,
-                M22: scale,
-                M31: (area.w as f32 - size.0 as f32 * scale) / 2.0,
-                M32: (area.h as f32 - size.1 as f32 * scale) / 2.0,
-                ..Default::default()
-            })?;
-            frame.AddVisual(&image, false, None)?;
-            root.AddVisual(&frame, false, None)?;
+/// What Windows shows in the wallpaper window. It outlives the player: when the GPU is released, the
+/// last picture stays on screen instead of the normal Windows wallpaper flashing up.
+pub struct Stage {
+    // Order = release order.
+    images: Vec<(IDCompositionVisual, Rect)>,
+    _target: IDCompositionTarget,
+    device: IDCompositionDevice,
+}
+
+impl Stage {
+    /// One picture per monitor: same content, but each monitor has its own position and crop.
+    pub fn new(hwnd: HWND, monitors: &[Monitor]) -> Result<Self> {
+        let left = monitors.iter().map(|m| m.bounds.x).min().unwrap_or(0);
+        let top = monitors.iter().map(|m| m.bounds.y).min().unwrap_or(0);
+        // SAFETY: ordinary COM calls; the window belongs to this process.
+        unsafe {
+            let device: IDCompositionDevice = DCompositionCreateDevice(None::<&IDXGIDevice>)?;
+            let target = device.CreateTargetForHwnd(hwnd, true)?;
+            let root = device.CreateVisual()?;
+            let mut images = Vec::new();
+            for area in monitors.iter().map(|m| m.bounds) {
+                let frame = device.CreateVisual()?;
+                frame.SetOffsetX2((area.x - left) as f32)?;
+                frame.SetOffsetY2((area.y - top) as f32)?;
+                frame.SetClip2(&D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: area.w as f32,
+                    bottom: area.h as f32,
+                })?;
+                let image = device.CreateVisual()?;
+                image.SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR)?;
+                frame.AddVisual(&image, false, None)?;
+                root.AddVisual(&frame, false, None)?;
+                images.push((image, area));
+            }
+            target.SetRoot(&root)?;
+            Ok(Self {
+                images,
+                _target: target,
+                device,
+            })
         }
-        target.SetRoot(&root)?;
-        device.Commit()?;
-        Ok(target)
+    }
+
+    /// Replaces what is on screen with the pictures of `player`, on all monitors at once.
+    pub fn show(&self, player: &Player) -> Result<()> {
+        let Format { width, height, .. } = player.frames.format;
+        // SAFETY: ordinary COM calls on live objects.
+        unsafe {
+            let content = self
+                .device
+                .CreateSurfaceFromHandle(*player.surface_handle)?;
+            for (image, area) in &self.images {
+                let scale = video::cover(width, height, *area) as f32;
+                image.SetContent(&content)?;
+                image.SetTransform2(&Matrix3x2 {
+                    M11: scale,
+                    M22: scale,
+                    M31: (area.w as f32 - width as f32 * scale) / 2.0,
+                    M32: (area.h as f32 - height as f32 * scale) / 2.0,
+                    ..Default::default()
+                })?;
+            }
+            self.device.Commit()
+        }
     }
 }

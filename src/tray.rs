@@ -10,6 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 use crate::library::{Wallpaper, normalized};
+use crate::ui;
 
 const ICON: &[u8] = include_bytes!("../assets/tray.png");
 pub const WM_TRAY: u32 = WM_APP + 1;
@@ -55,6 +56,7 @@ pub enum Command {
     OpenFile,
     TogglePause,
     ToggleAutostart,
+    ToggleDarkMode,
     Quit,
 }
 
@@ -68,7 +70,8 @@ pub fn menu(
     const OPEN: usize = 1;
     const PAUSE: usize = 2;
     const AUTOSTART: usize = 3;
-    const QUIT: usize = 4;
+    const DARK_MODE: usize = 4;
+    const QUIT: usize = 5;
     const FIRST: usize = 100;
     let current = current.map(normalized);
     let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
@@ -92,8 +95,11 @@ pub fn menu(
             AUTOSTART,
             w!("Start with Windows"),
         );
+        let dark = check(ui::dark_mode());
+        let _ = AppendMenuW(menu, MF_STRING | dark, DARK_MODE, w!("Dark mode"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, QUIT, w!("Quit"));
+        ui::apply_to_menus();
         let mut at = POINT::default();
         let _ = GetCursorPos(&mut at);
         // Without being in the foreground, the menu would not close on a click elsewhere.
@@ -114,6 +120,7 @@ pub fn menu(
         OPEN => Some(Command::OpenFile),
         PAUSE => Some(Command::TogglePause),
         AUTOSTART => Some(Command::ToggleAutostart),
+        DARK_MODE => Some(Command::ToggleDarkMode),
         QUIT => Some(Command::Quit),
         i if i >= FIRST => Some(Command::Show(list.swap_remove(i - FIRST).video)),
         _ => None,
@@ -169,6 +176,7 @@ pub fn pick_file(owner: Option<HWND>) -> Option<PathBuf> {
     let filter: Vec<u16> = "Videos\0*.mp4;*.m4v;*.mov;*.mkv;*.webm;*.avi;*.wmv\0\0"
         .encode_utf16()
         .collect();
+    ui::apply_to_menus();
     let mut file = [0u16; 1024];
     let mut dialog = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
@@ -187,15 +195,7 @@ pub fn pick_file(owner: Option<HWND>) -> Option<PathBuf> {
 }
 
 pub fn error_box(text: &str) {
-    // SAFETY: texts live through the call.
-    unsafe {
-        MessageBoxW(
-            None,
-            &HSTRING::from(text),
-            w!("frame-lite"),
-            MB_OK | MB_ICONWARNING,
-        );
-    }
+    ui::message(None, text, &["OK"]);
 }
 
 #[cfg(test)]

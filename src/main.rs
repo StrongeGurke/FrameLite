@@ -8,6 +8,7 @@ mod optimize;
 mod player;
 mod setup;
 mod tray;
+mod ui;
 mod video;
 
 use std::cell::RefCell;
@@ -35,7 +36,7 @@ use windows::core::{Error, HRESULT, PCWSTR, Result, w};
 
 use desktop::{Monitor, Rect};
 use frames::Frames;
-use player::Player;
+use player::{Player, Stage};
 
 /// How often to check whether windows cover the desktop. Events report most changes at once.
 const COVER_CHECK: Duration = Duration::from_secs(1);
@@ -65,6 +66,8 @@ thread_local! {
 }
 
 struct App {
+    // The stage draws into the window, so it goes first.
+    stage: Option<Stage>,
     wall: Option<HWND>,
     monitors: Vec<Monitor>,
     /// The selected video.
@@ -90,6 +93,7 @@ struct App {
 impl App {
     fn new() -> Self {
         let mut app = Self {
+            stage: None,
             wall: None,
             monitors: desktop::monitors(),
             source: None,
@@ -151,7 +155,7 @@ impl App {
         }
     }
 
-    /// Releases the decoder, textures and GPU device.
+    /// Releases the decoder, textures and GPU device. The last picture stays on screen.
     fn release(&mut self) {
         if let Some(player) = self.player.take()
             && !self.outdated
@@ -159,18 +163,13 @@ impl App {
             self.position = player.position();
         }
         self.running = false;
-        if let Some(wall) = self.wall {
-            // SAFETY: our own window.
-            unsafe {
-                let _ = ShowWindow(wall, SW_HIDE);
-            }
-        }
         trim_memory();
     }
 
     /// Starts over with window and monitors; the player starts on the next `tick`.
     fn rebuild(&mut self) {
         self.release();
+        self.stage = None;
         if let Some(wall) = self.wall.take() {
             // SAFETY: our own window; if Explorer already destroyed it, the call merely fails.
             unsafe {
@@ -213,6 +212,9 @@ impl App {
         if off || self.covered {
             return self.hidden(now, off);
         }
+        if self.user_paused && self.stage.is_some() && !self.outdated {
+            return self.hidden(now, true);
+        }
         self.hidden_since = None;
 
         let mut wake = None;
@@ -234,22 +236,21 @@ impl App {
             }
         }
         if self.user_paused {
-            self.running = false;
-            return wake;
+            return wake.or_else(|| self.hidden(now, true));
         }
         let Some(player) = self.player.as_mut() else {
             return wake;
         };
         if !self.running {
             self.running = true;
-            player.restart_clock();
+            player.resume();
         }
-        if Instant::now() >= player.due()
+        if player.wait().is_zero()
             && let Err(e) = player.advance()
         {
             return self.fail("Playback", &e);
         }
-        let due = player.due();
+        let due = Instant::now() + player.wait();
         if self.trim_at.is_some_and(|at| now >= at) {
             self.trim_at = None;
             trim_memory();
@@ -257,7 +258,8 @@ impl App {
         Some(due)
     }
 
-    /// Nobody can see the wallpaper: stop at once, release the GPU a little later.
+    /// Nobody can see the wallpaper, or it is paused: stop at once, release the GPU a little later.
+    /// `off`: there is no need to check whether it is still covered.
     fn hidden(&mut self, now: Instant, off: bool) -> Option<Instant> {
         self.running = false;
         // When the display is off, Windows reports it turning back on.
@@ -293,30 +295,34 @@ impl App {
         }
 
         // SAFETY: query only.
-        let wall = match self
-            .wall
-            .filter(|&w| unsafe { IsWindow(Some(w)) }.as_bool())
-        {
+        let exists = |&w: &HWND| unsafe { IsWindow(Some(w)) }.as_bool();
+        let wall = match self.wall.filter(exists) {
             Some(wall) => wall,
             None => {
                 let style = WS_EX_NOREDIRECTIONBITMAP
                     | WS_EX_NOACTIVATE
                     | WS_EX_TOOLWINDOW
                     | WS_EX_TRANSPARENT;
+                self.stage = None;
                 let wall = create_window(w!("frame-lite-wallpaper"), style)?;
                 self.wall = Some(wall);
                 desktop::embed(wall, desktop::bounding(&self.monitors))?;
                 wall
             }
         };
-        // A window holds only one composition, so the old picture has to go first.
-        self.player = None;
-        let mut player = Player::new(&file, wall, &self.monitors, self.position)?;
+        let stage = match self.stage.take() {
+            Some(stage) => stage,
+            None => Stage::new(wall, &self.monitors)?,
+        };
+        let stage = self.stage.insert(stage);
+        let mut player = Player::new(&file, self.position)?;
+        // The new pictures replace the old ones only when they are ready.
         player.advance()?;
+        stage.show(&player)?;
         self.player = Some(player);
         self.outdated = false;
         self.running = true;
-        // SAFETY: our own window. Shown only now, with the first frame ready.
+        // SAFETY: our own window.
         unsafe {
             let _ = ShowWindow(wall, SW_SHOWNOACTIVATE);
         }
@@ -471,6 +477,11 @@ fn show_menu(hwnd: HWND) {
             }
         }),
         Some(tray::Command::ToggleAutostart) => tray::toggle_autostart(),
+        Some(tray::Command::ToggleDarkMode) => {
+            let on = !ui::dark_mode();
+            ui::set_dark_mode(on);
+            let _ = library::save_dark_mode(on);
+        }
         // SAFETY: our own window.
         Some(tray::Command::Quit) => unsafe {
             let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -645,6 +656,12 @@ fn run(menu: bool) -> Result<()> {
                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
             );
         }
+    }
+    // The work takes a few milliseconds per second, but it must be on time: when other programs keep
+    // the processor busy, a normal thread gets its turn up to 30 ms late and the video stutters.
+    // SAFETY: affects only this thread.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
     tray::add_icon(control);
     APP.with(|app| *app.borrow_mut() = Some(App::new()));

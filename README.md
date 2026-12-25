@@ -19,7 +19,7 @@ your PC". In that case click **More info**, then **Run anyway**.
 
 Click the orange icon next to the clock (Windows may hide it behind the small ^ arrow) or open
 frame-lite from the Start menu. There you can change the wallpaper, pause it, switch "Start with
-Windows" on or off, and quit.
+Windows" on or off, choose between dark and light mode, and quit. Dark mode is the default.
 
 For scripts, `%LOCALAPPDATA%\Programs\frame-lite\frame-lite.exe` also understands:
 
@@ -43,7 +43,7 @@ Windows 11, Ryzen 7 7800X3D, RTX 5060 Ti, 3× 1080p, the same 4K 24 FPS video on
 | --- | ---: | ---: |
 | CPU, visible | 0.04 % | 0.60 % |
 | RAM (Task Manager), visible | 10 MB | 86–548 MB |
-| Committed memory | 101 MB | 635–1,313 MB |
+| Committed memory | 98 MB | 635–1,313 MB |
 | Graphics memory | 114 MB | 1,380 MB |
 | Threads | 13–18 | 117–125 |
 | CPU, desktop covered | 0.001 % | 0.012 % |
@@ -53,12 +53,17 @@ frame-rust does far more: scenes, web wallpapers, sound, a library with a user i
 memory figures include that interface. The CPU figures cover the process itself, not the share of the
 Windows compositor (DWM).
 
+On the GPU, frame-lite keeps the video decoder about 1.6 % busy. While the wallpaper is visible, the
+whole graphics card draws about 4 W more, including the work of the compositor.
+
 ## Why it needs so little
 
 - Videos are converted once, to monitor size and at most 30 FPS.
 - The GPU decodes. All monitors share one picture.
-- The process wakes about four times per second and hands Windows six frames with timestamps.
-- When nobody can see the desktop, everything stops; after 5 seconds the GPU is released too.
+- The process wakes about five times per second and hands Windows five frames with timestamps. Two
+  more are always in reserve, so the video stays smooth when the PC is busy.
+- When nobody can see the desktop, or you pause, everything stops; after 5 seconds the GPU is
+  released too. The last picture stays on screen, and playback continues from exactly there.
 
 ## Limits
 

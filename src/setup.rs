@@ -27,7 +27,7 @@ use windows::core::{HSTRING, Interface, PCWSTR, Result, w};
 
 use crate::frames::Frames;
 use crate::library::{self, Wallpaper};
-use crate::{desktop, tray, video};
+use crate::{desktop, tray, ui, video};
 
 const UNINSTALL_KEY: PCWSTR =
     w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\frame-lite");
@@ -166,13 +166,10 @@ fn register(exe: &Path, size: usize) {
 }
 
 pub fn uninstall(quiet: bool) {
-    // SAFETY: texts live through the call.
-    let ask = |text: PCWSTR, style| unsafe { MessageBoxW(None, text, w!("frame-lite"), style) };
     if !quiet {
-        let text = w!(
-            "Remove frame-lite from this PC?\n\nIts settings and prepared copies are deleted too. Your own videos and your Wallpaper Engine library are not touched."
-        );
-        if ask(text, MB_YESNO | MB_ICONQUESTION) != IDYES {
+        let text = "Remove frame-lite from this PC?\n\nIts settings and prepared copies are deleted \
+                    too. Your own videos and your Wallpaper Engine library are not touched.";
+        if !ui::message(None, text, &["&Remove", "Cancel"]) {
             return;
         }
     }
@@ -185,7 +182,7 @@ pub fn uninstall(quiet: bool) {
     }
     library::remove_data();
     if !quiet {
-        ask(w!("frame-lite was removed."), MB_OK | MB_ICONINFORMATION);
+        ui::message(None, "frame-lite was removed.", &["OK"]);
     }
     // A running program cannot delete itself, so a command prompt does it a moment later. It
     // removes the folder only if nothing else is in it.
@@ -207,6 +204,7 @@ const ID_CANCEL: usize = IDCANCEL.0 as usize;
 const ID_BACK: usize = 10;
 const ID_LIST: usize = 11;
 const ID_BROWSE: usize = 12;
+const ID_DARK: usize = 13;
 const POLL_TIMER: usize = 1;
 
 /// Size of the window contents and of the footer, for 96 DPI like all numbers in `layout`.
@@ -227,6 +225,7 @@ struct Wizard {
     title: HWND,
     text: HWND,
     autostart: HWND,
+    dark: HWND,
     list: HWND,
     preview: HWND,
     browse: HWND,
@@ -283,41 +282,21 @@ fn show() -> Result<()> {
     // SAFETY: ordinary window calls on this thread; the class outlives its window.
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
-        let module = GetModuleHandleW(None)?;
         InitCommonControlsEx(&INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
             dwICC: ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES,
         })
         .ok()?;
-        RegisterClassW(&WNDCLASSW {
-            lpfnWndProc: Some(window_proc),
-            hInstance: module.into(),
-            hIcon: LoadIconW(Some(module.into()), PCWSTR(1 as _)).unwrap_or_default(),
-            hCursor: LoadCursorW(None, IDC_ARROW)?,
-            hbrBackground: GetSysColorBrush(COLOR_WINDOW),
-            lpszClassName: w!("frame-lite-setup"),
-            ..Default::default()
-        });
-        let window = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            w!("frame-lite-setup"),
-            w!("frame-lite Setup"),
-            (WS_OVERLAPPEDWINDOW & !WS_THICKFRAME & !WS_MAXIMIZEBOX) | WS_CLIPCHILDREN,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            100,
-            100,
-            None,
-            None,
-            Some(module.into()),
-            None,
-        )?;
+        let style = WS_OVERLAPPEDWINDOW & !WS_THICKFRAME & !WS_MAXIMIZEBOX;
+        let class = w!("frame-lite-setup");
+        let window = ui::dialog_window(class, "frame-lite Setup", style, None, Some(window_proc))?;
         let wizard = Wizard::new(window)?;
         WIZARD.with(|w| {
             let _ = w.set(wizard);
         });
         with_wizard(|w| {
             w.resize();
+            ui::apply(window);
             w.show(Page::Welcome);
         });
         let _ = ShowWindow(window, SW_SHOWNORMAL);
@@ -351,16 +330,28 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_TIMER if wp.0 == POLL_TIMER => with_wizard(Wizard::poll),
         WM_DPICHANGED => with_wizard(Wizard::resize),
-        WM_CTLCOLORSTATIC => {
-            // SAFETY: system colors need no cleanup; `wp` is the device context of the control.
-            unsafe {
-                let dc = HDC(wp.0 as *mut c_void);
-                SetTextColor(dc, COLORREF(GetSysColor(COLOR_WINDOWTEXT)));
-                SetBkColor(dc, COLORREF(GetSysColor(COLOR_WINDOW)));
-                return LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize);
-            }
+        WM_CTLCOLORSTATIC => return ui::color_control(wp, ui::Area::Page),
+        WM_CTLCOLORLISTBOX => return ui::color_control(wp, ui::Area::Field),
+        WM_CTLCOLORBTN => {
+            // SAFETY: `lp` is the button.
+            let id = unsafe { GetDlgCtrlID(HWND(lp.0 as *mut c_void)) } as usize;
+            let footer = [ID_BACK, ID_NEXT, ID_CANCEL].contains(&id);
+            let area = if footer {
+                ui::Area::Footer
+            } else {
+                ui::Area::Page
+            };
+            return ui::color_control(wp, area);
         }
-        WM_PAINT => with_wizard(Wizard::paint_footer),
+        WM_NOTIFY if wp.0 == 0 || wp.0 == ID_DARK => return ui::draw_checkbox(lp),
+        WM_DRAWITEM if wp.0 == ID_LIST => {
+            ui::draw_list_item(lp);
+            return LRESULT(1);
+        }
+        WM_ERASEBKGND => {
+            ui::paint_back(hwnd, HDC(wp.0 as *mut c_void), FOOTER);
+            return LRESULT(1);
+        }
         WM_CLOSE => with_wizard(Wizard::close),
         // SAFETY: only ends our own message loop.
         WM_DESTROY => unsafe { PostQuitMessage(0) },
@@ -382,59 +373,45 @@ fn send(control: HWND, msg: u32, wp: usize, lp: isize) -> isize {
     unsafe { SendMessageW(control, msg, Some(WPARAM(wp)), Some(LPARAM(lp))) }.0
 }
 
+fn is_checked(control: HWND) -> bool {
+    send(control, BM_GETCHECK, 0, 0) == BST_CHECKED.0 as isize
+}
+
 impl Wizard {
     fn new(window: HWND) -> Result<Self> {
-        let control = |class, text, style: i32, id: usize| {
-            // SAFETY: creates a child of our own window; the parent owns and destroys it.
-            unsafe {
-                CreateWindowExW(
-                    WINDOW_EX_STYLE(0),
-                    class,
-                    text,
-                    WS_CHILD | WINDOW_STYLE(style as u32),
-                    0,
-                    0,
-                    0,
-                    0,
-                    Some(window),
-                    Some(HMENU(id as *mut c_void)),
-                    None,
-                    None,
-                )
-            }
-        };
+        let control = |class, text, style, id| ui::control(window, class, text, style, id);
         let tab = WS_TABSTOP.0 as i32;
-        let list_style =
-            tab | (WS_BORDER | WS_VSCROLL).0 as i32 | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT;
+        let list_style = tab
+            | (WS_BORDER | WS_VSCROLL).0 as i32
+            | LBS_NOTIFY
+            | LBS_NOINTEGRALHEIGHT
+            | LBS_OWNERDRAWFIXED
+            | LBS_HASSTRINGS;
         let update = installed_exe().is_file();
         let wizard = Self {
             window,
-            icon: control(w!("STATIC"), w!(""), SS_ICON.0 as i32, 0)?,
-            title: control(w!("STATIC"), w!(""), 0, 0)?,
-            text: control(w!("STATIC"), w!(""), SS_NOPREFIX.0 as i32, 0)?,
+            icon: control(w!("STATIC"), "", SS_ICON.0 as i32, 0)?,
+            title: control(w!("STATIC"), "", 0, 0)?,
+            text: control(w!("STATIC"), "", SS_NOPREFIX.0 as i32, 0)?,
             autostart: control(
                 w!("BUTTON"),
-                w!("&Start frame-lite with Windows"),
+                "&Start frame-lite with Windows",
                 tab | BS_AUTOCHECKBOX,
                 0,
             )?,
-            list: control(w!("LISTBOX"), w!("Wallpapers"), list_style, ID_LIST)?,
-            preview: control(
-                w!("STATIC"),
-                w!(""),
-                (SS_BITMAP.0 | SS_CENTERIMAGE.0) as i32,
-                0,
-            )?,
+            dark: control(w!("BUTTON"), "&Dark mode", tab | BS_AUTOCHECKBOX, ID_DARK)?,
+            list: control(w!("LISTBOX"), "Wallpapers", list_style, ID_LIST)?,
+            preview: control(w!("STATIC"), "", (SS_BITMAP.0 | SS_CENTERIMAGE.0) as i32, 0)?,
             browse: control(
                 w!("BUTTON"),
-                w!("Choose a &video file…"),
+                "Choose a &video file…",
                 tab | BS_PUSHBUTTON,
                 ID_BROWSE,
             )?,
-            progress: control(w!("msctls_progress32"), w!(""), PBS_MARQUEE as i32, 0)?,
-            back: control(w!("BUTTON"), w!("&Back"), tab | BS_PUSHBUTTON, ID_BACK)?,
-            next: control(w!("BUTTON"), w!("&Next"), tab | BS_DEFPUSHBUTTON, ID_NEXT)?,
-            cancel: control(w!("BUTTON"), w!("Cancel"), tab | BS_PUSHBUTTON, ID_CANCEL)?,
+            progress: control(w!("msctls_progress32"), "", PBS_MARQUEE as i32, 0)?,
+            back: control(w!("BUTTON"), "&Back", tab | BS_PUSHBUTTON, ID_BACK)?,
+            next: control(w!("BUTTON"), "&Next", tab | BS_DEFPUSHBUTTON, ID_NEXT)?,
+            cancel: control(w!("BUTTON"), "Cancel", tab | BS_PUSHBUTTON, ID_CANCEL)?,
             page: Cell::new(Page::Welcome),
             update,
             videos: RefCell::default(),
@@ -444,6 +421,7 @@ impl Wizard {
         // An update keeps the current setting.
         let autostart = !update || tray::autostart();
         send(wizard.autostart, BM_SETCHECK, usize::from(autostart), 0);
+        send(wizard.dark, BM_SETCHECK, usize::from(ui::dark_mode()), 0);
         send(wizard.progress, PBM_SETMARQUEE, 1, 30);
         wizard.fill_list();
         Ok(wizard)
@@ -495,18 +473,7 @@ impl Wizard {
         unsafe {
             let dpi = GetDpiForWindow(self.window) as i32;
             let px = |v: i32| v * dpi / 96;
-            let font = |size: i32, weight: FONT_WEIGHT| {
-                let mut font = LOGFONTW {
-                    lfHeight: -px(size),
-                    lfWeight: weight.0 as i32,
-                    lfQuality: CLEARTYPE_QUALITY,
-                    ..Default::default()
-                };
-                for (to, from) in font.lfFaceName.iter_mut().zip("Segoe UI".encode_utf16()) {
-                    *to = from;
-                }
-                CreateFontIndirectW(&font)
-            };
+            let font = |size, weight| ui::font(px(size), weight);
             let old = self
                 .fonts
                 .replace([font(14, FW_NORMAL), font(22, FW_SEMIBOLD)]);
@@ -519,8 +486,10 @@ impl Wizard {
             place(self.icon, 32, 26, 40, 40, normal);
             place(self.title, 86, 30, 482, 34, large);
             place(self.text, 32, 88, 536, 196, normal);
-            place(self.autostart, 32, 306, 536, 26, normal);
+            place(self.autostart, 32, 300, 536, 26, normal);
+            place(self.dark, 32, 328, 536, 26, normal);
             place(self.list, 32, 140, 256, 204, normal);
+            send(self.list, LB_SETITEMHEIGHT, 0, px(24) as isize);
             place(self.preview, 304, 140, 264, 149, normal);
             place(self.browse, 304, 312, 264, 32, normal);
             place(self.progress, 32, 150, 536, 6, normal);
@@ -545,49 +514,10 @@ impl Wizard {
                 let _ = DestroyIcon(HICON(old as *mut c_void));
             }
 
-            // Centered on the monitor the window is on.
-            let mut frame = RECT {
-                right: px(WINDOW.0),
-                bottom: px(WINDOW.1),
-                ..Default::default()
-            };
-            let style = WINDOW_STYLE(GetWindowLongW(self.window, GWL_STYLE) as u32);
-            let _ = windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi(
-                &mut frame,
-                style,
-                false,
-                WINDOW_EX_STYLE(0),
-                dpi as u32,
-            );
-            let (w, h) = (frame.right - frame.left, frame.bottom - frame.top);
-            let mut monitor = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            let _ = GetMonitorInfoW(
-                MonitorFromWindow(self.window, MONITOR_DEFAULTTONEAREST),
-                &mut monitor,
-            );
-            let area = monitor.rcWork;
-            let x = area.left + (area.right - area.left - w) / 2;
-            let y = area.top + (area.bottom - area.top - h) / 2;
-            let _ = MoveWindow(self.window, x, y, w, h, true);
+            ui::center(self.window, px(WINDOW.0), px(WINDOW.1));
         }
         if self.page.get() == Page::Choose {
             self.show_preview();
-        }
-    }
-
-    fn paint_footer(&self) {
-        // SAFETY: normal painting of our own window.
-        unsafe {
-            let mut paint = PAINTSTRUCT::default();
-            let dc = BeginPaint(self.window, &mut paint);
-            let mut area = RECT::default();
-            let _ = GetClientRect(self.window, &mut area);
-            area.top = area.bottom - FOOTER * GetDpiForWindow(self.window) as i32 / 96;
-            FillRect(dc, &area, GetSysColorBrush(COLOR_BTNFACE));
-            let _ = EndPaint(self.window, &paint);
         }
     }
 
@@ -652,6 +582,7 @@ impl Wizard {
             (self.icon, true),
             (self.title, true),
             (self.autostart, page == Page::Welcome),
+            (self.dark, page == Page::Welcome),
             (self.list, choose),
             (self.preview, choose),
             (self.browse, choose),
@@ -696,6 +627,8 @@ impl Wizard {
     /// Shows the same thumbnail as Explorer.
     fn show_preview(&self) {
         let bitmap = self.chosen().and_then(|video| {
+            // Steam reports its folder with forward slashes, which the shell does not accept.
+            let video = video.to_string_lossy().replace('/', "\\");
             // SAFETY: ordinary COM calls; the text lives through the call.
             unsafe {
                 let mut area = RECT::default();
@@ -705,7 +638,7 @@ impl Wizard {
                     cy: area.bottom,
                 };
                 let item: IShellItemImageFactory =
-                    SHCreateItemFromParsingName(&HSTRING::from(video.as_path()), None).ok()?;
+                    SHCreateItemFromParsingName(&HSTRING::from(video), None).ok()?;
                 item.GetImage(size, SIIGBF_RESIZETOFIT).ok()
             }
         });
@@ -726,6 +659,10 @@ impl Wizard {
     fn command(&self, id: usize, event: u32) {
         match (self.page.get(), id) {
             (_, ID_CANCEL) => self.close(),
+            (_, ID_DARK) => {
+                ui::set_dark_mode(is_checked(self.dark));
+                ui::apply(self.window);
+            }
             (Page::Welcome, ID_NEXT) => self.show(Page::Choose),
             (Page::Choose, ID_BACK) => self.show(Page::Welcome),
             (Page::Choose, ID_LIST) if event == LBN_SELCHANGE => self.show_preview(),
@@ -762,15 +699,7 @@ impl Wizard {
     }
 
     fn message(&self, text: &str) {
-        // SAFETY: the text lives through the call.
-        unsafe {
-            MessageBoxW(
-                Some(self.window),
-                &HSTRING::from(text),
-                w!("frame-lite Setup"),
-                MB_OK | MB_ICONWARNING,
-            );
-        }
+        ui::message(Some(self.window), text, &["OK"]);
     }
 
     /// Prepares the wallpaper first. If that fails, nothing has been installed yet.
@@ -819,10 +748,11 @@ impl Wizard {
         if !finished {
             return self.unplayable();
         }
-        let autostart = send(self.autostart, BM_GETCHECK, 0, 0) == BST_CHECKED.0 as isize;
+        let autostart = is_checked(self.autostart);
         let saved = self
             .chosen()
             .map_or(Ok(()), |video| library::save_selection(&video));
+        let saved = saved.and_then(|()| library::save_dark_mode(ui::dark_mode()));
         match saved.and_then(|()| install(autostart)) {
             Ok(()) => self.show(Page::Done),
             Err(e) => {
