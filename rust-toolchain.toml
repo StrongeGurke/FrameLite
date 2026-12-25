@@ -1,0 +1,4 @@
+# The GNU variant brings its own linker, so Visual Studio is not needed.
+[toolchain]
+channel = "stable-x86_64-pc-windows-gnu"
+components = ["rustfmt", "clippy"]

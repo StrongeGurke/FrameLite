@@ -1,0 +1,53 @@
+[package]
+name = "frame-lite"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Plays video wallpapers behind the desktop icons, using as little CPU and RAM as possible"
+repository = "https://github.com/StrongeGurke/frame-lite"
+publish = false
+
+[dependencies]
+# Pinned on purpose: these are the last versions with ready-made import libraries. Newer ones need
+# a complete dlltool including an assembler on the GNU toolchain.
+windows-result = "=0.3.0"
+windows-strings = "=0.3.0"
+windows = { version = "=0.59.0", features = [
+    "Foundation_Numerics",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_CompositionSwapchain",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_MediaFoundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_System_WindowsProgramming",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
