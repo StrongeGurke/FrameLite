@@ -102,6 +102,24 @@ pub fn save_dark_mode(on: bool) -> std::io::Result<()> {
     fs::write(theme_file(), if on { "dark" } else { "light" })
 }
 
+fn updates_file() -> PathBuf {
+    env_dir("APPDATA").join("updates.txt")
+}
+
+/// Updates are installed automatically unless this was switched off.
+pub fn load_auto_update() -> bool {
+    !fs::read_to_string(updates_file()).is_ok_and(|text| text.trim() == "manual")
+}
+
+pub fn save_auto_update(on: bool) -> std::io::Result<()> {
+    fs::write(updates_file(), if on { "automatic" } else { "manual" })
+}
+
+/// Holds the downloaded setup until the next search. Does not exist by itself.
+pub fn update_dir() -> PathBuf {
+    env_dir("LOCALAPPDATA").join("update")
+}
+
 pub struct Wallpaper {
     pub title: String,
     pub video: PathBuf,
@@ -202,35 +220,66 @@ fn vdf_paths(vdf: &str) -> Vec<PathBuf> {
 }
 
 /// Reads a text value from the top level. Deeper levels contain keys of the same name
-/// (`"type" : "color"`), so the depth is tracked.
+/// (`"type" : "color"`).
 fn json_string(json: &str, key: &str) -> Option<String> {
-    let mut chars = json.chars().peekable();
-    let mut depth = 0;
-    let mut last_key = None;
+    json_texts(json)
+        .into_iter()
+        .find(|t| t.depth == 1 && t.key == key)
+        .map(|t| t.value)
+}
+
+/// A text value from a JSON file and where it was found.
+pub struct JsonText {
+    /// 1 is the top level; both objects and lists count.
+    pub depth: usize,
+    /// The same for all values that belong to the same object.
+    pub object: usize,
+    pub key: String,
+    pub value: String,
+}
+
+/// All text values with a key. Numbers and texts in lists are skipped, damaged files are read as far
+/// as possible.
+pub fn json_texts(json: &str) -> Vec<JsonText> {
+    let mut chars = json.chars();
+    let mut texts = Vec::new();
+    // The objects and lists around the current position, each with its own number.
+    let mut open = Vec::new();
+    let mut count = 0;
+    let mut key = String::new();
     let mut is_value = false;
     while let Some(c) = chars.next() {
         match c {
             '{' | '[' => {
-                depth += 1;
+                count += 1;
+                open.push(count);
+                key.clear();
                 is_value = false;
             }
-            '}' | ']' => depth -= 1,
+            '}' | ']' => {
+                open.pop();
+            }
             ':' => is_value = true,
             ',' => is_value = false,
             '"' => {
-                let text = json_text(&mut chars)?;
-                if depth == 1 {
-                    if !is_value {
-                        last_key = Some(text);
-                    } else if last_key.as_deref() == Some(key) {
-                        return Some(text);
-                    }
+                let Some(text) = json_text(&mut chars) else {
+                    break;
+                };
+                if !is_value {
+                    key = text;
+                } else if let Some(&object) = open.last() {
+                    texts.push(JsonText {
+                        depth: open.len(),
+                        object,
+                        key: std::mem::take(&mut key),
+                        value: text,
+                    });
                 }
             }
             _ => {}
         }
     }
-    None
+    texts
 }
 
 /// The rest of a JSON string after its opening quote.

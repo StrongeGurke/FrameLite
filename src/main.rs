@@ -9,6 +9,7 @@ mod player;
 mod setup;
 mod tray;
 mod ui;
+mod update;
 mod video;
 
 use std::cell::RefCell;
@@ -51,6 +52,12 @@ const WM_STATUS: u32 = WM_APP + 3;
 /// The Start menu entry opens the same menu as the tray icon.
 const WM_MENU: u32 = WM_APP + 4;
 const MENU_TIMER: usize = 1;
+const UPDATE_TIMER: usize = 2;
+/// The first search for updates waits until Windows has settled down after signing in.
+const FIRST_UPDATE_CHECK_MS: u32 = 60_000;
+const UPDATE_CHECK_MS: u32 = 6 * 60 * 60 * 1000;
+/// The bit for "Paused" in the answer to `WM_STATUS`.
+const PAUSED_BIT: isize = 1 << 3;
 
 // The window procedure and hooks only set these flags; the work happens in `App::tick`.
 static CHECK_COVER: AtomicBool = AtomicBool::new(true);
@@ -403,6 +410,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 }
             });
         }
+        WM_TIMER if wp.0 == UPDATE_TIMER => update_due(hwnd),
         WM_WTSSESSION_CHANGE => match wp.0 as u32 {
             WTS_SESSION_LOCK => LOCKED.store(true, Relaxed),
             WTS_SESSION_UNLOCK => LOCKED.store(false, Relaxed),
@@ -445,6 +453,24 @@ unsafe extern "system" fn on_window_event(
     CHECK_COVER.store(true, Relaxed);
 }
 
+/// Dialogs and downloads run in a process of their own, so their memory does not linger.
+fn spawn_self(arg: &str) {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = Command::new(exe).arg(arg).spawn();
+    }
+}
+
+fn update_due(hwnd: HWND) {
+    // SAFETY: our own window; replaces the timer that has just fired.
+    unsafe { SetTimer(Some(hwnd), UPDATE_TIMER, UPDATE_CHECK_MS, None) };
+    // Left over from the last update.
+    let _ = std::fs::remove_dir_all(library::update_dir());
+    // A copy that was started from somewhere else must not change the installed one.
+    if library::load_auto_update() && setup::is_installed() {
+        spawn_self("--auto-update");
+    }
+}
+
 fn show_menu(hwnd: HWND) {
     // The menu runs its own message loop; the timer keeps the video going.
     // SAFETY: our own window.
@@ -464,10 +490,10 @@ fn show_menu(hwnd: HWND) {
             let _ = library::save_selection(&path);
             RELOAD.store(true, Relaxed);
         }
-        Some(tray::Command::OpenFile) => {
-            if let Ok(exe) = std::env::current_exe() {
-                let _ = Command::new(exe).arg("--pick").spawn();
-            }
+        Some(tray::Command::OpenFile) => spawn_self("--pick"),
+        Some(tray::Command::CheckForUpdates) => spawn_self("--check-for-updates"),
+        Some(tray::Command::ToggleAutoUpdate) => {
+            let _ = library::save_auto_update(!library::load_auto_update());
         }
         Some(tray::Command::TogglePause) => APP.with(|app| {
             if let Ok(mut app) = app.try_borrow_mut()
@@ -514,6 +540,15 @@ fn notify_running(msg: u32) -> bool {
     }
 }
 
+/// The state of the running instance as bits, 0 if there is none.
+fn running_status() -> isize {
+    // SAFETY: queries the control window of the running instance.
+    unsafe {
+        FindWindowW(w!("frame-lite-control"), None)
+            .map_or(0, |w| SendMessageW(w, WM_STATUS, None, None).0)
+    }
+}
+
 fn print_status() {
     const NAMES: [&str; 9] = [
         "Video selected",
@@ -531,11 +566,7 @@ fn print_status() {
     unsafe {
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
     }
-    // SAFETY: queries the control window of the running instance.
-    let bits = unsafe {
-        FindWindowW(w!("frame-lite-control"), None)
-            .map_or(0, |w| SendMessageW(w, WM_STATUS, None, None).0)
-    };
+    let bits = running_status();
     let mut text = String::new();
     if bits == 0 {
         text += "FrameLite is not running\n";
@@ -561,6 +592,7 @@ fn main() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     let mut menu = false;
+    let mut paused = false;
     match args.first().and_then(|a| a.to_str()) {
         None if std::env::current_exe().is_ok_and(|exe| setup::is_setup(&exe)) => {
             setup::run();
@@ -570,7 +602,15 @@ fn main() {
             setup::uninstall(args.iter().any(|a| a.as_os_str() == "--quiet"));
             return;
         }
+        Some("--install-update") => {
+            let quiet = args.iter().any(|a| a.as_os_str() == "--quiet");
+            setup::install_update(args.get(1).and_then(|a| a.to_str()), quiet);
+            return;
+        }
+        Some("--check-for-updates") => return update::check(false),
+        Some("--auto-update") => return update::check(true),
         Some("--menu") => menu = true,
+        Some("--paused") => paused = true,
         Some("--optimize") => std::process::exit(optimize_command(&args[1..])),
         Some("--pick") => {
             if let Some(path) = tray::pick_file(None)
@@ -594,7 +634,7 @@ fn main() {
     if notify_running(if menu { WM_MENU } else { WM_RELOAD }) {
         return;
     }
-    if let Err(e) = run(menu) {
+    if let Err(e) = run(menu, paused) {
         tray::error_box(&format!("FrameLite could not start:\n{e}"));
     }
 }
@@ -627,7 +667,7 @@ fn optimize_command(args: &[PathBuf]) -> i32 {
     }
 }
 
-fn run(menu: bool) -> Result<()> {
+fn run(menu: bool, paused: bool) -> Result<()> {
     start_media()?;
     let control = create_window(w!("frame-lite-control"), WS_EX_TOOLWINDOW)?;
     // SAFETY: all calls concern our own window or report events to this thread.
@@ -664,7 +704,11 @@ fn run(menu: bool) -> Result<()> {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
     tray::add_icon(control);
-    APP.with(|app| *app.borrow_mut() = Some(App::new()));
+    let mut app = App::new();
+    app.user_paused = paused;
+    APP.with(|cell| *cell.borrow_mut() = Some(app));
+    // SAFETY: a timer of our own window.
+    unsafe { SetTimer(Some(control), UPDATE_TIMER, FIRST_UPDATE_CHECK_MS, None) };
     if menu {
         notify_running(WM_MENU);
     }

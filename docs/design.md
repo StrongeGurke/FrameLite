@@ -69,4 +69,18 @@ Windows drops them, menus become light again and nothing else breaks. Check boxe
 dialogs are drawn by FrameLite, because Windows has no dark version of them. High contrast always
 wins.
 
+## Updates
+
+- The player only has a timer. Searching, downloading and the dialogs run in a child process
+  (`update.rs`), as with all rare work.
+- The downloaded setup installs itself (`--install-update`), not the old version. So each version can
+  bring its own installation steps, such as replacing a shortcut.
+- The new program is written next to the old one and then renamed. If that fails, the old version
+  starts again.
+- The release says which version it is, and the setup checks that against its own number. Otherwise a
+  release with the wrong file would be installed again at every search.
+- The checksum comes from GitHub like the file itself. It protects against damaged downloads, not
+  against someone who controls the GitHub account. That would take a signature with a separate key.
+- The tag must be `v1.2.3` and the file `frame-lite-setup.exe`. Drafts and pre-releases are ignored.
+
 **Not included yet:** scene, web and application wallpapers, sound, different wallpapers per monitor, playlists.

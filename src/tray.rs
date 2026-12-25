@@ -9,7 +9,7 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
-use crate::library::{Wallpaper, normalized};
+use crate::library::{self, Wallpaper, normalized};
 use crate::ui;
 
 const ICON: &[u8] = include_bytes!("../assets/tray.png");
@@ -57,6 +57,8 @@ pub enum Command {
     TogglePause,
     ToggleAutostart,
     ToggleDarkMode,
+    ToggleAutoUpdate,
+    CheckForUpdates,
     Quit,
 }
 
@@ -71,7 +73,9 @@ pub fn menu(
     const PAUSE: usize = 2;
     const AUTOSTART: usize = 3;
     const DARK_MODE: usize = 4;
-    const QUIT: usize = 5;
+    const AUTO_UPDATE: usize = 5;
+    const CHECK_UPDATES: usize = 6;
+    const QUIT: usize = 7;
     const FIRST: usize = 100;
     let current = current.map(normalized);
     let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
@@ -98,6 +102,14 @@ pub fn menu(
         let dark = check(ui::dark_mode());
         let _ = AppendMenuW(menu, MF_STRING | dark, DARK_MODE, w!("Dark mode"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING | check(library::load_auto_update()),
+            AUTO_UPDATE,
+            w!("Install updates automatically"),
+        );
+        let _ = AppendMenuW(menu, MF_STRING, CHECK_UPDATES, w!("Check for updates…"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, QUIT, w!("Quit"));
         ui::apply_to_menus();
         let mut at = POINT::default();
@@ -121,6 +133,8 @@ pub fn menu(
         PAUSE => Some(Command::TogglePause),
         AUTOSTART => Some(Command::ToggleAutostart),
         DARK_MODE => Some(Command::ToggleDarkMode),
+        AUTO_UPDATE => Some(Command::ToggleAutoUpdate),
+        CHECK_UPDATES => Some(Command::CheckForUpdates),
         QUIT => Some(Command::Quit),
         i if i >= FIRST => Some(Command::Show(list.swap_remove(i - FIRST).video)),
         _ => None,

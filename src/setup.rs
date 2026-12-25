@@ -59,6 +59,11 @@ fn remove_old_shortcut() {
     let _ = fs::remove_file(start_menu().join("frame-lite.lnk"));
 }
 
+pub fn is_installed() -> bool {
+    std::env::current_exe()
+        .is_ok_and(|exe| library::normalized(&exe) == library::normalized(&installed_exe()))
+}
+
 /// Browsers rename repeated downloads to "frame-lite-setup (1).exe", so part of the name is enough.
 pub fn is_setup(exe: &Path) -> bool {
     exe.file_stem()
@@ -85,29 +90,71 @@ fn quit_running() {
     }
 }
 
-fn install(autostart: bool) -> std::io::Result<()> {
+/// Installs this program and starts it, with `args`.
+fn install(autostart: bool, args: Option<&str>) -> std::io::Result<()> {
     quit_running();
     let exe = installed_exe();
     fs::create_dir_all(install_dir())?;
     // Not `fs::copy`: that would also copy the "downloaded from the internet" mark, and Windows
     // would ask again at every start.
     let program = fs::read(std::env::current_exe()?)?;
-    let mut result = fs::write(&exe, &program);
-    for _ in 0..20 {
+    // The old program stays usable until the new one is completely written.
+    let new = exe.with_extension("new");
+    fs::write(&new, &program)?;
+    let mut result = fs::rename(&new, &exe);
+    for _ in 0..25 {
         if result.is_ok() {
             break;
         }
         // A virus scanner or a closing dialog may still hold the old file for a moment.
         thread::sleep(Duration::from_millis(200));
-        result = fs::write(&exe, &program);
+        result = fs::rename(&new, &exe);
+    }
+    if result.is_err() {
+        let _ = fs::remove_file(&new);
     }
     result?;
     create_shortcut(&exe)?;
     remove_old_shortcut();
     register(&exe, program.len());
     tray::set_autostart(autostart.then_some(&exe));
-    Command::new(&exe).current_dir(install_dir()).spawn()?;
-    Ok(())
+    start_installed(args)
+}
+
+fn start_installed(args: Option<&str>) -> std::io::Result<()> {
+    Command::new(installed_exe())
+        .args(args)
+        .current_dir(install_dir())
+        .spawn()
+        .map(drop)
+}
+
+/// Runs in the setup that `update.rs` has downloaded. `version` is what the release promised: if this
+/// is a different one, installing it would repeat at every search.
+pub fn install_update(version: Option<&str>, quiet: bool) {
+    let current = env!("CARGO_PKG_VERSION");
+    // Uninstalled in the meantime? Then it must not come back by itself.
+    if version != Some(current) || (quiet && !installed_exe().is_file()) {
+        return;
+    }
+    // SAFETY: once per process, before any other COM call.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    let paused = crate::running_status() & crate::PAUSED_BIT != 0;
+    let args = paused.then_some("--paused");
+    let text = match install(tray::autostart(), args) {
+        Ok(()) => format!("FrameLite was updated to version {current}."),
+        Err(e) => {
+            let _ = fs::write(library::log_file(), format!("Update: {e}\n"));
+            // The old version keeps going.
+            let _ = start_installed(args);
+            format!("The update could not be installed.\n\n{e}")
+        }
+    };
+    if !quiet {
+        ui::message(None, &text, &["OK"]);
+    }
 }
 
 fn create_shortcut(exe: &Path) -> Result<()> {
@@ -238,6 +285,7 @@ struct Wizard {
     text: HWND,
     autostart: HWND,
     dark: HWND,
+    updates: HWND,
     list: HWND,
     preview: HWND,
     browse: HWND,
@@ -412,6 +460,12 @@ impl Wizard {
                 0,
             )?,
             dark: control(w!("BUTTON"), "&Dark mode", tab | BS_AUTOCHECKBOX, ID_DARK)?,
+            updates: control(
+                w!("BUTTON"),
+                "Install &updates automatically",
+                tab | BS_AUTOCHECKBOX,
+                0,
+            )?,
             list: control(w!("LISTBOX"), "Wallpapers", list_style, ID_LIST)?,
             preview: control(w!("STATIC"), "", (SS_BITMAP.0 | SS_CENTERIMAGE.0) as i32, 0)?,
             browse: control(
@@ -434,6 +488,8 @@ impl Wizard {
         let autostart = !update || tray::autostart();
         send(wizard.autostart, BM_SETCHECK, usize::from(autostart), 0);
         send(wizard.dark, BM_SETCHECK, usize::from(ui::dark_mode()), 0);
+        let updates = usize::from(library::load_auto_update());
+        send(wizard.updates, BM_SETCHECK, updates, 0);
         send(wizard.progress, PBM_SETMARQUEE, 1, 30);
         wizard.fill_list();
         Ok(wizard)
@@ -498,8 +554,9 @@ impl Wizard {
             place(self.icon, 32, 26, 40, 40, normal);
             place(self.title, 86, 30, 482, 34, large);
             place(self.text, 32, 88, 536, 196, normal);
-            place(self.autostart, 32, 300, 536, 26, normal);
-            place(self.dark, 32, 328, 536, 26, normal);
+            place(self.autostart, 32, 274, 536, 26, normal);
+            place(self.updates, 32, 302, 536, 26, normal);
+            place(self.dark, 32, 330, 536, 26, normal);
             place(self.list, 32, 140, 256, 204, normal);
             send(self.list, LB_SETITEMHEIGHT, 0, px(24) as isize);
             place(self.preview, 304, 140, 264, 149, normal);
@@ -594,6 +651,7 @@ impl Wizard {
             (self.icon, true),
             (self.title, true),
             (self.autostart, page == Page::Welcome),
+            (self.updates, page == Page::Welcome),
             (self.dark, page == Page::Welcome),
             (self.list, choose),
             (self.preview, choose),
@@ -606,11 +664,11 @@ impl Wizard {
         // SAFETY: only our own controls.
         unsafe {
             let dpi = GetDpiForWindow(self.window) as i32;
-            // The list and the progress bar need the space below the first lines.
-            let height = if matches!(page, Page::Choose | Page::Working) {
-                46
-            } else {
-                210
+            // Other controls need the space below the text.
+            let height = match page {
+                Page::Welcome => 182,
+                Page::Choose | Page::Working => 46,
+                Page::Done => 210,
             };
             let size = (536 * dpi / 96, height * dpi / 96);
             let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_SHOWWINDOW;
@@ -765,7 +823,9 @@ impl Wizard {
             .chosen()
             .map_or(Ok(()), |video| library::save_selection(&video));
         let saved = saved.and_then(|()| library::save_dark_mode(ui::dark_mode()));
-        match saved.and_then(|()| install(autostart)) {
+        let updates = is_checked(self.updates);
+        let saved = saved.and_then(|()| library::save_auto_update(updates));
+        match saved.and_then(|()| install(autostart, None)) {
             Ok(()) => self.show(Page::Done),
             Err(e) => {
                 self.show(Page::Choose);

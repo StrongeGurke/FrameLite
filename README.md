@@ -12,14 +12,16 @@ A replacement for Wallpaper Engine if all you want is your video wallpaper. One 
 No administrator rights needed. The program is not code-signed, so Windows may show "Windows protected
 your PC". In that case click **More info**, then **Run anyway**.
 
-**Update:** download and open the new setup; your settings are kept.
+**Update:** happens by itself, see [Updates](#updates). Version 0.3.1 and older cannot do that yet:
+download and open the new setup once; your settings are kept.
 **Uninstall:** Windows Settings → Apps → Installed apps → FrameLite. Nothing is left behind.
 
 ## Use
 
 Click the orange icon next to the clock (Windows may hide it behind the small ^ arrow) or open
-FrameLite from the Start menu (up to version 0.3.0 it is listed there as "frame-lite"). There you can change the wallpaper, pause it, switch "Start with
-Windows" on or off, choose between dark and light mode, and quit. Dark mode is the default.
+FrameLite from the Start menu (up to version 0.3.0 it is listed there as "frame-lite"). There you can
+change the wallpaper, pause it, switch "Start with Windows" on or off, choose between dark and light
+mode, look for updates, and quit. Dark mode is the default.
 
 For scripts, `%LOCALAPPDATA%\Programs\frame-lite\frame-lite.exe` also understands:
 
@@ -27,12 +29,24 @@ For scripts, `%LOCALAPPDATA%\Programs\frame-lite\frame-lite.exe` also understand
 | --- | --- |
 | `frame-lite.exe "<video or Workshop folder>"` | Set the wallpaper, even while FrameLite is running |
 | `frame-lite.exe --status` | State and last error |
+| `frame-lite.exe --check-for-updates` | Look for a new version and ask before installing it |
 | `frame-lite.exe --quit` | Quit |
 | `frame-lite.exe --uninstall --quiet` | Uninstall without asking |
 
 The first time you use a video, it is prepared for a few seconds. The original is left untouched. The
 prepared version is stored in `%LOCALAPPDATA%\frame-lite\cache` (up to 1 GB, the oldest go first) and
 can be deleted at any time.
+
+## Updates
+
+FrameLite looks for a new version one minute after it starts and then every six hours, and installs it
+by itself. The wallpaper restarts for a moment; settings and pause are kept. To decide yourself, switch
+off "Install updates automatically" in the menu or in the setup. "Check for updates…" always works.
+
+The search asks GitHub for the latest release of this repository and sends nothing about you or your PC
+beyond what every web request contains, such as your IP address. When automatic updates are off,
+FrameLite never goes online by itself. A download is only installed if its SHA-256 matches the one
+GitHub lists for the release.
 
 ## Measurements
 
