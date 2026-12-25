@@ -116,12 +116,12 @@ fn version_info() -> Vec<u8> {
     }
     let strings = [
         ("CompanyName", "StrongeGurke"),
-        ("FileDescription", "frame-lite"),
+        ("FileDescription", "FrameLite"),
         ("FileVersion", &version),
         ("InternalName", "frame-lite"),
         ("LegalCopyright", "GPL-3.0-only"),
         ("OriginalFilename", "frame-lite.exe"),
-        ("ProductName", "frame-lite"),
+        ("ProductName", "FrameLite"),
         ("ProductVersion", &version),
     ]
     .map(|(key, value)| block(key, true, &utf16(value), &[]));

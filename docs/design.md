@@ -1,4 +1,4 @@
-# frame-lite: design
+# FrameLite: design
 
 **Goal:** replace Wallpaper Engine / frame-rust for video wallpapers. 0 % CPU in Task Manager, minimal RAM.
 
@@ -66,7 +66,7 @@ by the clock.
 Dark by default; light mode is a check box in the setup and in the menu (`ui.rs`). Windows draws menus
 and classic controls dark only through unnamed functions of `uxtheme.dll` (133, 135, 136). If a future
 Windows drops them, menus become light again and nothing else breaks. Check boxes, list lines and message
-dialogs are drawn by frame-lite, because Windows has no dark version of them. High contrast always
+dialogs are drawn by FrameLite, because Windows has no dark version of them. High contrast always
 wins.
 
 **Not included yet:** scene, web and application wallpapers, sound, different wallpapers per monitor, playlists.

@@ -35,7 +35,7 @@ pub fn add_icon(hwnd: HWND) {
         data.hIcon = CreateIconFromResourceEx(ICON, true, 0x0003_0000, 32, 32, LR_DEFAULTCOLOR)
             .or_else(|_| LoadIconW(None, IDI_APPLICATION))
             .unwrap_or_default();
-        for (to, from) in data.szTip.iter_mut().zip("frame-lite".encode_utf16()) {
+        for (to, from) in data.szTip.iter_mut().zip("FrameLite".encode_utf16()) {
             *to = from;
         }
         let _ = Shell_NotifyIconW(NIM_ADD, &data);

@@ -1,5 +1,5 @@
 #![windows_subsystem = "windows"]
-//! frame-lite: video wallpapers behind the desktop icons, using as little CPU and RAM as possible.
+//! FrameLite: video wallpapers behind the desktop icons, using as little CPU and RAM as possible.
 
 mod desktop;
 mod frames;
@@ -490,7 +490,7 @@ fn show_menu(hwnd: HWND) {
     }
 }
 
-/// Saves the selection. A running frame-lite picks it up immediately.
+/// Saves the selection. A running FrameLite picks it up immediately.
 fn select(path: &Path) -> bool {
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
     if library::resolve(&path).is_none() {
@@ -526,7 +526,7 @@ fn print_status() {
         "Energy saver",
         "Preparing",
     ];
-    // As a windowed program frame-lite has no console of its own, so use the caller's.
+    // As a windowed program FrameLite has no console of its own, so use the caller's.
     // SAFETY: fails harmlessly if the caller has no console or redirects the output.
     unsafe {
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
@@ -538,7 +538,7 @@ fn print_status() {
     };
     let mut text = String::new();
     if bits == 0 {
-        text += "frame-lite is not running\n";
+        text += "FrameLite is not running\n";
     } else {
         for (i, name) in NAMES.iter().enumerate() {
             text += &format!(
@@ -595,7 +595,7 @@ fn main() {
         return;
     }
     if let Err(e) = run(menu) {
-        tray::error_box(&format!("frame-lite could not start:\n{e}"));
+        tray::error_box(&format!("FrameLite could not start:\n{e}"));
     }
 }
 

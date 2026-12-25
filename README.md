@@ -1,11 +1,11 @@
-# frame-lite
+# FrameLite
 
 Plays video wallpapers behind the desktop icons, using as little CPU and RAM as possible.
 A replacement for Wallpaper Engine if all you want is your video wallpaper. One file, 0.5 MB.
 
 ## Install
 
-1. **[Download frame-lite-setup.exe](https://github.com/StrongeGurke/frame-lite/releases/latest/download/frame-lite-setup.exe)** and open it.
+1. **[Download frame-lite-setup.exe](https://github.com/StrongeGurke/FrameLite/releases/latest/download/frame-lite-setup.exe)** and open it.
 2. Choose a wallpaper: one of your Wallpaper Engine videos or any video file.
 3. Click Install. A few seconds later it is playing.
 
@@ -13,19 +13,19 @@ No administrator rights needed. The program is not code-signed, so Windows may s
 your PC". In that case click **More info**, then **Run anyway**.
 
 **Update:** download and open the new setup; your settings are kept.
-**Uninstall:** Windows Settings → Apps → Installed apps → frame-lite. Nothing is left behind.
+**Uninstall:** Windows Settings → Apps → Installed apps → FrameLite. Nothing is left behind.
 
 ## Use
 
 Click the orange icon next to the clock (Windows may hide it behind the small ^ arrow) or open
-frame-lite from the Start menu. There you can change the wallpaper, pause it, switch "Start with
+FrameLite from the Start menu (up to version 0.3.0 it is listed there as "frame-lite"). There you can change the wallpaper, pause it, switch "Start with
 Windows" on or off, choose between dark and light mode, and quit. Dark mode is the default.
 
 For scripts, `%LOCALAPPDATA%\Programs\frame-lite\frame-lite.exe` also understands:
 
 | Command | Effect |
 | --- | --- |
-| `frame-lite.exe "<video or Workshop folder>"` | Set the wallpaper, even while frame-lite is running |
+| `frame-lite.exe "<video or Workshop folder>"` | Set the wallpaper, even while FrameLite is running |
 | `frame-lite.exe --status` | State and last error |
 | `frame-lite.exe --quit` | Quit |
 | `frame-lite.exe --uninstall --quiet` | Uninstall without asking |
@@ -39,7 +39,7 @@ can be deleted at any time.
 Windows 11, Ryzen 7 7800X3D, RTX 5060 Ti, 3× 1080p, the same 4K 24 FPS video on all monitors
 (`tools/measure.ps1`, December 25, 2026):
 
-| | frame-lite | frame-rust 3.3 |
+| | FrameLite | frame-rust 3.3 |
 | --- | ---: | ---: |
 | CPU, visible | 0.04 % | 0.60 % |
 | RAM (Task Manager), visible | 10 MB | 86–548 MB |
@@ -53,7 +53,7 @@ frame-rust does far more: scenes, web wallpapers, sound, a library with a user i
 memory figures include that interface. The CPU figures cover the process itself, not the share of the
 Windows compositor (DWM).
 
-On the GPU, frame-lite keeps the video decoder about 1.6 % busy. While the wallpaper is visible, the
+On the GPU, FrameLite keeps the video decoder about 1.6 % busy. While the wallpaper is visible, the
 whole graphics card draws about 4 W more, including the work of the compositor.
 
 ## Why it needs so little

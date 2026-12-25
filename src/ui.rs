@@ -455,14 +455,14 @@ pub fn message(owner: Option<HWND>, text: &str, buttons: &[&str]) -> bool {
             MB_OK
         };
         // SAFETY: the texts live through the call.
-        unsafe { MessageBoxW(owner, &HSTRING::from(text), w!("frame-lite"), style) == IDOK }
+        unsafe { MessageBoxW(owner, &HSTRING::from(text), w!("FrameLite"), style) == IDOK }
     })
 }
 
 fn show_message(owner: Option<HWND>, text: &str, buttons: &[&str]) -> Result<bool> {
     let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
     let class = w!("frame-lite-message");
-    let window = dialog_window(class, "frame-lite", style, owner, Some(message_proc))?;
+    let window = dialog_window(class, "FrameLite", style, owner, Some(message_proc))?;
     // SAFETY: ordinary calls on our own windows; the font is deleted after its last user.
     unsafe {
         let dpi = GetDpiForWindow(window) as i32;

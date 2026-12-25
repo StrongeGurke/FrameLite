@@ -44,9 +44,19 @@ fn installed_exe() -> PathBuf {
     install_dir().join("frame-lite.exe")
 }
 
-fn shortcut() -> PathBuf {
+fn start_menu() -> PathBuf {
     PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default())
-        .join("Microsoft\\Windows\\Start Menu\\Programs\\frame-lite.lnk")
+        .join("Microsoft\\Windows\\Start Menu\\Programs")
+}
+
+fn shortcut() -> PathBuf {
+    start_menu().join("FrameLite.lnk")
+}
+
+/// Up to version 0.3.0 the program was called "frame-lite". Its file, folder and registry names
+/// stay that way, so updates keep working; only the old shortcut has to go.
+fn remove_old_shortcut() {
+    let _ = fs::remove_file(start_menu().join("frame-lite.lnk"));
 }
 
 /// Browsers rename repeated downloads to "frame-lite-setup (1).exe", so part of the name is enough.
@@ -57,7 +67,7 @@ pub fn is_setup(exe: &Path) -> bool {
 
 // ---------------------------------------------------------------- Installing and removing
 
-/// Ends a running frame-lite and waits until its file is free.
+/// Ends a running FrameLite and waits until its file is free.
 fn quit_running() {
     // SAFETY: finds the control window of the running instance; the handle is closed again.
     unsafe {
@@ -93,6 +103,7 @@ fn install(autostart: bool) -> std::io::Result<()> {
     }
     result?;
     create_shortcut(&exe)?;
+    remove_old_shortcut();
     register(&exe, program.len());
     tray::set_autostart(autostart.then_some(&exe));
     Command::new(&exe).current_dir(install_dir()).spawn()?;
@@ -115,11 +126,11 @@ fn create_shortcut(exe: &Path) -> Result<()> {
     }
 }
 
-/// Makes frame-lite appear under "Installed apps" in the Windows settings.
+/// Makes FrameLite appear under "Installed apps" in the Windows settings.
 fn register(exe: &Path, size: usize) {
     let exe = exe.display();
     let texts = [
-        (w!("DisplayName"), "frame-lite".to_owned()),
+        (w!("DisplayName"), "FrameLite".to_owned()),
         (w!("DisplayVersion"), env!("CARGO_PKG_VERSION").to_owned()),
         (w!("Publisher"), "StrongeGurke".to_owned()),
         (w!("DisplayIcon"), format!("{exe}")),
@@ -167,7 +178,7 @@ fn register(exe: &Path, size: usize) {
 
 pub fn uninstall(quiet: bool) {
     if !quiet {
-        let text = "Remove frame-lite from this PC?\n\nIts settings and prepared copies are deleted \
+        let text = "Remove FrameLite from this PC?\n\nIts settings and prepared copies are deleted \
                     too. Your own videos and your Wallpaper Engine library are not touched.";
         if !ui::message(None, text, &["&Remove", "Cancel"]) {
             return;
@@ -176,13 +187,14 @@ pub fn uninstall(quiet: bool) {
     quit_running();
     tray::set_autostart(None);
     let _ = fs::remove_file(shortcut());
+    remove_old_shortcut();
     // SAFETY: deletes only our own key.
     unsafe {
         let _ = RegDeleteTreeW(HKEY_CURRENT_USER, UNINSTALL_KEY);
     }
     library::remove_data();
     if !quiet {
-        ui::message(None, "frame-lite was removed.", &["OK"]);
+        ui::message(None, "FrameLite was removed.", &["OK"]);
     }
     // A running program cannot delete itself, so a command prompt does it a moment later. It
     // removes the folder only if nothing else is in it.
@@ -247,7 +259,7 @@ thread_local! {
 /// Shows the wizard until it is finished or closed.
 pub fn run() {
     if windows_build() < WINDOWS_11 {
-        tray::error_box("frame-lite needs Windows 11.");
+        tray::error_box("FrameLite needs Windows 11.");
         return;
     }
     if let Err(e) = show() {
@@ -289,7 +301,7 @@ fn show() -> Result<()> {
         .ok()?;
         let style = WS_OVERLAPPEDWINDOW & !WS_THICKFRAME & !WS_MAXIMIZEBOX;
         let class = w!("frame-lite-setup");
-        let window = ui::dialog_window(class, "frame-lite Setup", style, None, Some(window_proc))?;
+        let window = ui::dialog_window(class, "FrameLite Setup", style, None, Some(window_proc))?;
         let wizard = Wizard::new(window)?;
         WIZARD.with(|w| {
             let _ = w.set(wizard);
@@ -395,7 +407,7 @@ impl Wizard {
             text: control(w!("STATIC"), "", SS_NOPREFIX.0 as i32, 0)?,
             autostart: control(
                 w!("BUTTON"),
-                "&Start frame-lite with Windows",
+                "&Start FrameLite with Windows",
                 tab | BS_AUTOCHECKBOX,
                 0,
             )?,
@@ -526,17 +538,17 @@ impl Wizard {
         let found = !self.videos.borrow().is_empty();
         let (title, text, next) = match page {
             Page::Welcome if self.update => (
-                "Update frame-lite",
-                "frame-lite is already installed. This brings it up to date and keeps your \
+                "Update FrameLite",
+                "FrameLite is already installed. This brings it up to date and keeps your \
                  settings.\n\nYou can also choose a different wallpaper in the next step.",
                 "&Next",
             ),
             Page::Welcome => (
-                "Welcome to frame-lite",
-                "frame-lite plays a video as your desktop wallpaper, using next to no CPU and \
+                "Welcome to FrameLite",
+                "FrameLite plays a video as your desktop wallpaper, using next to no CPU and \
                  memory.\n\nSetup takes less than a minute:\n\n\
                  \u{2003}1.\u{2002}You choose a wallpaper.\n\
-                 \u{2003}2.\u{2002}frame-lite prepares it for your screen.\n\
+                 \u{2003}2.\u{2002}FrameLite prepares it for your screen.\n\
                  \u{2003}3.\u{2002}Done. It is already playing.\n\n\
                  It is installed just for you and needs no administrator rights.",
                 "&Next",
@@ -558,17 +570,17 @@ impl Wizard {
                 "&Install",
             ),
             Page::Done => (
-                "frame-lite is ready",
+                "FrameLite is ready",
                 if self.chosen().is_some() {
                     "Your wallpaper is now playing behind your desktop icons.\n\n\
-                     To change or pause it, click the orange frame-lite icon next to the clock. \
-                     Windows may hide it behind the small ^ arrow. You can also open frame-lite \
+                     To change or pause it, click the orange FrameLite icon next to the clock. \
+                     Windows may hide it behind the small ^ arrow. You can also open FrameLite \
                      from the Start menu.\n\n\
                      When windows cover your whole desktop, the wallpaper pauses by itself to \
                      save power."
                 } else {
-                    "To choose your wallpaper, click the orange frame-lite icon next to the clock. \
-                     Windows may hide it behind the small ^ arrow. You can also open frame-lite \
+                    "To choose your wallpaper, click the orange FrameLite icon next to the clock. \
+                     Windows may hide it behind the small ^ arrow. You can also open FrameLite \
                      from the Start menu."
                 },
                 "&Finish",
@@ -679,7 +691,7 @@ impl Wizard {
             return;
         };
         let Some(wallpaper) = library::resolve(&file) else {
-            self.message("This file is not a video that frame-lite can play.");
+            self.message("This file is not a video that FrameLite can play.");
             return;
         };
         let known =
@@ -757,7 +769,7 @@ impl Wizard {
             Ok(()) => self.show(Page::Done),
             Err(e) => {
                 self.show(Page::Choose);
-                self.message(&format!("frame-lite could not be installed:\n{e}"));
+                self.message(&format!("FrameLite could not be installed:\n{e}"));
             }
         }
     }
