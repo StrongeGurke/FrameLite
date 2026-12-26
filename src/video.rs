@@ -11,9 +11,6 @@ use windows::core::{GUID, HSTRING, Interface, Result};
 use crate::desktop::Rect;
 
 pub const VIDEO_STREAM: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
-/// More frames per second only cost power; 60 FPS videos play every second frame.
-const MAX_FPS: f64 = 30.0;
-
 /// Media Foundation counts time in units of 100 ns.
 pub const SECOND: i64 = 10_000_000;
 
@@ -74,11 +71,12 @@ pub struct Info {
 }
 
 /// Opens `path` with the GPU decoder. Media Foundation scales the frames down on the way to the
-/// size that is enough for `monitors`.
+/// size that is enough for `monitors`, and delivers them as `format`.
 pub fn open(
     path: &Path,
     gpu: &Gpu,
     monitors: &[Rect],
+    format: &GUID,
 ) -> Result<(IMFSourceReader, Info, (u32, u32))> {
     // SAFETY: ordinary COM calls on live objects.
     unsafe {
@@ -102,7 +100,7 @@ pub fn open(
 
         let wanted = MFCreateMediaType()?;
         wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-        wanted.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+        wanted.SetGUID(&MF_MT_SUBTYPE, format)?;
         wanted.SetUINT64(&MF_MT_FRAME_SIZE, u64::from(w) << 32 | u64::from(h))?;
         reader.SetCurrentMediaType(VIDEO_STREAM, None, &wanted)?;
         Ok((reader, info, (w, h)))
@@ -139,9 +137,9 @@ pub fn read(reader: &IMFSourceReader) -> Result<Option<(i64, IMFSample)>> {
     }
 }
 
-/// Only every n-th frame is shown; this is n.
-pub fn frame_step(fps: f64) -> u32 {
-    (fps / (MAX_FPS * 1.05)).ceil().max(1.0) as u32
+/// Only every n-th frame is shown, so that there are at most `max_fps` per second; this is n.
+pub fn frame_step(fps: f64, max_fps: u32) -> u32 {
+    (fps / (f64::from(max_fps) * 1.05)).ceil().max(1.0) as u32
 }
 
 /// The smallest picture size that still fills every monitor. Never larger than the video.
@@ -162,7 +160,7 @@ pub fn cover(width: u32, height: u32, area: Rect) -> f64 {
 }
 
 /// Where the prepared version is stored. If the video or the monitors change, so does the name.
-pub fn cached_path(source: &Path, monitors: &[Rect]) -> Option<PathBuf> {
+pub fn cached_path(source: &Path, monitors: &[Rect], max_fps: u32) -> Option<PathBuf> {
     let meta = std::fs::metadata(source).ok()?;
     let changed = meta
         .modified()
@@ -174,7 +172,11 @@ pub fn cached_path(source: &Path, monitors: &[Rect]) -> Option<PathBuf> {
     let width = monitors.iter().map(|m| m.w).max().unwrap_or(0);
     let height = monitors.iter().map(|m| m.h).max().unwrap_or(0);
     let source = crate::library::normalized(source);
-    let key = format!("{source}|{}|{changed}|[({width}, {height})]", meta.len());
+    let mut key = format!("{source}|{}|{changed}|[({width}, {height})]", meta.len());
+    // Without an addition for 30, videos prepared by older versions stay valid.
+    if max_fps != 30 {
+        key += &format!("|{max_fps}");
+    }
     // FNV-1a: stable across program versions, unlike the hasher in std.
     let hash = key.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
@@ -219,10 +221,13 @@ mod tests {
     }
 
     #[test]
-    fn frame_step_caps_at_thirty() {
-        assert_eq!([24.0, 29.97, 30.0].map(frame_step), [1, 1, 1]);
-        assert_eq!([50.0, 59.94, 60.0].map(frame_step), [2, 2, 2]);
-        assert_eq!(frame_step(120.0), 4);
+    fn frame_step_keeps_to_the_limit() {
+        let steps = |fps: [f64; 5], max| fps.map(|f| frame_step(f, max));
+        assert_eq!(
+            steps([24.0, 29.97, 30.0, 59.94, 120.0], 30),
+            [1, 1, 1, 2, 4]
+        );
+        assert_eq!(steps([24.0, 50.0, 60.0, 59.94, 120.0], 60), [1, 1, 1, 1, 2]);
     }
 
     #[test]
@@ -231,23 +236,24 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("Video.mp4");
         std::fs::write(&file, b"x").unwrap();
-        let name = cached_path(&file, &[FHD]);
+        let name = cached_path(&file, &[FHD], 30);
         assert!(name.is_some());
 
         let slashes = PathBuf::from(file.to_string_lossy().replace('\\', "/").to_uppercase());
-        assert_eq!(cached_path(&slashes, &[FHD]), name);
+        assert_eq!(cached_path(&slashes, &[FHD], 30), name);
         let small = Rect {
             w: 1280,
             h: 720,
             ..FHD
         };
-        assert_eq!(cached_path(&file, &[small, FHD]), name);
+        assert_eq!(cached_path(&file, &[small, FHD], 30), name);
         let large = Rect {
             w: 2560,
             h: 1440,
             ..FHD
         };
-        assert_ne!(cached_path(&file, &[FHD, large]), name);
+        assert_ne!(cached_path(&file, &[FHD, large], 30), name);
+        assert_ne!(cached_path(&file, &[FHD], 60), name);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

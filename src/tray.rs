@@ -7,10 +7,10 @@ use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Controls::Dialogs::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, PCWSTR, PWSTR, w};
+use windows::core::{PCWSTR, PWSTR, w};
 
-use crate::library::{self, Wallpaper, normalized};
-use crate::ui;
+use crate::menus;
+use crate::settings::Settings;
 
 const ICON: &[u8] = include_bytes!("../assets/tray.png");
 pub const WM_TRAY: u32 = WM_APP + 1;
@@ -52,66 +52,30 @@ pub fn remove_icon(hwnd: HWND) {
 }
 
 pub enum Command {
-    Show(PathBuf),
-    OpenFile,
+    Open,
     TogglePause,
-    ToggleAutostart,
-    ToggleDarkMode,
-    ToggleAutoUpdate,
-    CheckForUpdates,
+    Next,
     Quit,
 }
 
-/// Shows the menu and waits for a choice.
-pub fn menu(
-    hwnd: HWND,
-    mut list: Vec<Wallpaper>,
-    current: Option<&Path>,
-    paused: bool,
-) -> Option<Command> {
+/// Shows the menu and waits for a choice. Everything else is in the window.
+pub fn menu(hwnd: HWND, paused: bool) -> Option<Command> {
     const OPEN: usize = 1;
     const PAUSE: usize = 2;
-    const AUTOSTART: usize = 3;
-    const DARK_MODE: usize = 4;
-    const AUTO_UPDATE: usize = 5;
-    const CHECK_UPDATES: usize = 6;
-    const QUIT: usize = 7;
-    const FIRST: usize = 100;
-    let current = current.map(normalized);
-    let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
+    const NEXT: usize = 3;
+    const QUIT: usize = 4;
     // SAFETY: the menu is created and destroyed here; texts live through the calls.
     let picked = unsafe {
         let menu = CreatePopupMenu().ok()?;
-        for (i, w) in list.iter().enumerate() {
-            let on = current == Some(normalized(&w.video));
-            // A single & would mark a keyboard shortcut.
-            let title = HSTRING::from(w.title.replace('&', "&&"));
-            let _ = AppendMenuW(menu, MF_STRING | check(on), FIRST + i, &title);
-        }
-        if !list.is_empty() {
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        }
-        let _ = AppendMenuW(menu, MF_STRING, OPEN, w!("Open video file…"));
-        let _ = AppendMenuW(menu, MF_STRING | check(paused), PAUSE, w!("Pause"));
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING | check(autostart()),
-            AUTOSTART,
-            w!("Start with Windows"),
-        );
-        let dark = check(ui::dark_mode());
-        let _ = AppendMenuW(menu, MF_STRING | dark, DARK_MODE, w!("Dark mode"));
+        let _ = AppendMenuW(menu, MF_STRING, OPEN, w!("Open FrameLite"));
+        let _ = SetMenuDefaultItem(menu, OPEN as u32, 0);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING | check(library::load_auto_update()),
-            AUTO_UPDATE,
-            w!("Install updates automatically"),
-        );
-        let _ = AppendMenuW(menu, MF_STRING, CHECK_UPDATES, w!("Check for updates…"));
+        let check = if paused { MF_CHECKED } else { MF_UNCHECKED };
+        let _ = AppendMenuW(menu, MF_STRING | check, PAUSE, w!("Pause"));
+        let _ = AppendMenuW(menu, MF_STRING, NEXT, w!("Next wallpaper"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, QUIT, w!("Quit"));
-        ui::apply_to_menus();
+        menus::color(Settings::load().dark);
         let mut at = POINT::default();
         let _ = GetCursorPos(&mut at);
         // Without being in the foreground, the menu would not close on a click elsewhere.
@@ -129,14 +93,10 @@ pub fn menu(
         picked.0 as usize
     };
     match picked {
-        OPEN => Some(Command::OpenFile),
+        OPEN => Some(Command::Open),
         PAUSE => Some(Command::TogglePause),
-        AUTOSTART => Some(Command::ToggleAutostart),
-        DARK_MODE => Some(Command::ToggleDarkMode),
-        AUTO_UPDATE => Some(Command::ToggleAutoUpdate),
-        CHECK_UPDATES => Some(Command::CheckForUpdates),
+        NEXT => Some(Command::Next),
         QUIT => Some(Command::Quit),
-        i if i >= FIRST => Some(Command::Show(list.swap_remove(i - FIRST).video)),
         _ => None,
     }
 }
@@ -155,14 +115,6 @@ pub fn autostart() -> bool {
         )
     }
     .is_ok()
-}
-
-pub fn toggle_autostart() {
-    if autostart() {
-        set_autostart(None);
-    } else if let Ok(exe) = std::env::current_exe() {
-        set_autostart(Some(&exe));
-    }
 }
 
 /// Starts `exe` with Windows from now on, or nothing.
@@ -185,36 +137,59 @@ pub fn set_autostart(exe: Option<&Path>) {
     }
 }
 
-/// The file dialog. It loads half of Explorer, so the player runs it in a child process.
-pub fn pick_file(owner: Option<HWND>) -> Option<PathBuf> {
+/// The file dialog for one or several videos.
+pub fn pick_files(owner: Option<HWND>) -> Vec<PathBuf> {
     let filter: Vec<u16> = "Videos\0*.mp4;*.m4v;*.mov;*.mkv;*.webm;*.avi;*.wmv\0\0"
         .encode_utf16()
         .collect();
-    ui::apply_to_menus();
-    let mut file = [0u16; 1024];
+    let mut names = vec![0u16; 32 << 10];
     let mut dialog = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: owner.unwrap_or_default(),
         lpstrFilter: PCWSTR(filter.as_ptr()),
-        lpstrFile: PWSTR(file.as_mut_ptr()),
-        nMaxFile: file.len() as u32,
-        Flags: OFN_FILEMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_HIDEREADONLY,
+        lpstrFile: PWSTR(names.as_mut_ptr()),
+        nMaxFile: names.len() as u32,
+        Flags: OFN_FILEMUSTEXIST
+            | OFN_EXPLORER
+            | OFN_NOCHANGEDIR
+            | OFN_HIDEREADONLY
+            | OFN_ALLOWMULTISELECT,
         ..Default::default()
     };
     // SAFETY: all pointers in `dialog` live through the call.
-    unsafe { GetOpenFileNameW(&mut dialog) }.as_bool().then(|| {
-        let len = file.iter().position(|&c| c == 0).unwrap_or(file.len());
-        PathBuf::from(String::from_utf16_lossy(&file[..len]))
-    })
+    if !unsafe { GetOpenFileNameW(&mut dialog) }.as_bool() {
+        return Vec::new();
+    }
+    split_names(&names)
 }
 
-pub fn error_box(text: &str) {
-    ui::message(None, text, &["OK"]);
+/// One file comes as its path; several as their folder and then the names, each ending with a zero.
+fn split_names(names: &[u16]) -> Vec<PathBuf> {
+    let mut parts = names
+        .split(|&c| c == 0)
+        .take_while(|p| !p.is_empty())
+        .map(|p| PathBuf::from(String::from_utf16_lossy(p)));
+    let Some(first) = parts.next() else {
+        return Vec::new();
+    };
+    let files: Vec<_> = parts.map(|name| first.join(name)).collect();
+    if files.is_empty() { vec![first] } else { files }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_or_several_files_are_understood() {
+        let split = |text: &str| split_names(&text.encode_utf16().collect::<Vec<_>>());
+        assert_eq!(split("C:\\a b.mp4\0\0\0"), [PathBuf::from("C:\\a b.mp4")]);
+        assert_eq!(
+            split("D:\\v\0a.mp4\0b.mp4\0\0x"),
+            [PathBuf::from("D:\\v\\a.mp4"), PathBuf::from("D:\\v\\b.mp4")]
+        );
+        assert!(split("\0\0").is_empty());
+    }
 
     #[test]
     fn windows_accepts_the_embedded_icon() {

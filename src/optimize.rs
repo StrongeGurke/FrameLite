@@ -11,11 +11,11 @@ use crate::library;
 use crate::video::{self, Gpu, SECOND};
 
 /// Turns `source` into the version the player plays. The original is left untouched.
-pub fn run(source: &Path, dest: &Path, monitors: &[Rect]) -> Result<()> {
+pub fn run(source: &Path, dest: &Path, monitors: &[Rect], max_fps: u32) -> Result<()> {
     let encoded = dest.with_extension("tmp.mp4");
     let partial = dest.with_extension("tmp");
     // Rename only when done: an interrupted run never leaves a broken file in the cache.
-    let result = convert(source, &encoded, monitors)
+    let result = convert(source, &encoded, monitors, max_fps)
         .and_then(|()| unpack(&encoded, &partial))
         .and_then(|()| std::fs::rename(&partial, dest).map_err(Into::into));
     library::trim_cache(dest);
@@ -62,10 +62,10 @@ fn unpack(encoded: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-fn convert(source: &Path, dest: &Path, monitors: &[Rect]) -> Result<()> {
+fn convert(source: &Path, dest: &Path, monitors: &[Rect], max_fps: u32) -> Result<()> {
     let gpu = Gpu::new()?;
-    let (reader, info, (width, height)) = video::open(source, &gpu, monitors)?;
-    let step = video::frame_step(info.fps);
+    let (reader, info, (width, height)) = video::open(source, &gpu, monitors, &MFVideoFormat_NV12)?;
+    let step = video::frame_step(info.fps, max_fps);
     let fps = info.fps / f64::from(step);
     // Generous: 0.25 bits per pixel and frame, about 12 Mbit/s for 1080p at 24 FPS.
     let bitrate = (f64::from(width) * f64::from(height) * fps * 0.25) as u32;

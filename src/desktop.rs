@@ -3,15 +3,17 @@
 //! Embedding into Explorer follows `crates/desktop-host` of frame-rust (GPL-3.0-only,
 //! https://github.com/aliumutidiz/frame-rust).
 
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, ScreenToClient,
+    BLACK_BRUSH, DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW,
+    GetStockObject, HBRUSH, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW, ScreenToClient,
 };
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{Result, w};
+use windows::core::{PCWSTR, Result, w};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rect {
@@ -38,8 +40,10 @@ impl From<RECT> for Rect {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Monitor {
+    /// Stays the same when the monitors are rearranged or the PC restarts.
+    pub id: String,
     pub bounds: Rect,
     /// Without the taskbar: exactly what a maximized window covers.
     pub work: Rect,
@@ -47,16 +51,21 @@ pub struct Monitor {
 
 pub fn monitors() -> Vec<Monitor> {
     unsafe extern "system" fn add(m: HMONITOR, _: HDC, _: *mut RECT, list: LPARAM) -> BOOL {
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
+        let mut info = MONITORINFOEXW {
+            monitorInfo: MONITORINFO {
+                cbSize: size_of::<MONITORINFOEXW>() as u32,
+                ..Default::default()
+            },
             ..Default::default()
         };
-        // SAFETY: `list` points to the Vec in `monitors`, which outlives the call.
+        // SAFETY: `list` points to the Vec in `monitors`, which outlives the call. The larger
+        // structure begins with the smaller one.
         unsafe {
-            if GetMonitorInfoW(m, &mut info).as_bool() {
+            if GetMonitorInfoW(m, (&raw mut info).cast()).as_bool() {
                 (*(list.0 as *mut Vec<Monitor>)).push(Monitor {
-                    bounds: info.rcMonitor.into(),
-                    work: info.rcWork.into(),
+                    id: monitor_id(&info.szDevice),
+                    bounds: info.monitorInfo.rcMonitor.into(),
+                    work: info.monitorInfo.rcWork.into(),
                 });
             }
         }
@@ -68,6 +77,29 @@ pub fn monitors() -> Vec<Monitor> {
         let _ = EnumDisplayMonitors(None, None, Some(add), LPARAM(&raw mut list as isize));
     }
     list
+}
+
+/// The model and connector of the monitor on `device` ("\\\\.\\DISPLAY1"), or `device` itself.
+fn monitor_id(device: &[u16]) -> String {
+    // EDD_GET_DEVICE_INTERFACE_NAME
+    const UNIQUE_NAME: u32 = 1;
+    let text = |chars: &[u16]| {
+        let len = chars.iter().position(|&c| c == 0).unwrap_or(chars.len());
+        String::from_utf16_lossy(&chars[..len])
+    };
+    let mut monitor = DISPLAY_DEVICEW {
+        cb: size_of::<DISPLAY_DEVICEW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `device` comes null-terminated from Windows; `monitor` is complete.
+    let known =
+        unsafe { EnumDisplayDevicesW(PCWSTR(device.as_ptr()), 0, &mut monitor, UNIQUE_NAME) };
+    let id = text(&monitor.DeviceID);
+    if known.as_bool() && !id.is_empty() {
+        id
+    } else {
+        text(device)
+    }
 }
 
 /// The rectangle that encloses all monitors.
@@ -126,6 +158,56 @@ fn find_host() -> Result<(HWND, Option<HWND>)> {
     }
 }
 
+unsafe extern "system" fn backdrop_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // SAFETY: passes the message on unchanged.
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+/// Creates a black child right behind `wall`, for the bars beside a picture that does not fill the
+/// monitor. Windows destroys it together with the wallpaper layer. It has to be a layered window:
+/// the desktop has no surface of its own that an ordinary child could be painted on.
+pub fn backdrop(wall: HWND) -> Result<HWND> {
+    let class = w!("frame-lite-backdrop");
+    // SAFETY: a plain child window next to our own; its class only paints the background.
+    unsafe {
+        let module = GetModuleHandleW(None)?;
+        // Fails if the class exists already, which is fine.
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(backdrop_proc),
+            hInstance: module.into(),
+            hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+            lpszClassName: class,
+            ..Default::default()
+        });
+        let parent = GetParent(wall)?;
+        let mut area = RECT::default();
+        GetWindowRect(wall, &mut area)?;
+        let mut origin = POINT {
+            x: area.left,
+            y: area.top,
+        };
+        let _ = ScreenToClient(parent, &mut origin);
+        let black = CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED,
+            class,
+            None,
+            WS_CHILD,
+            origin.x,
+            origin.y,
+            area.right - area.left,
+            area.bottom - area.top,
+            Some(parent),
+            None,
+            Some(module.into()),
+            None,
+        )?;
+        SetLayeredWindowAttributes(black, COLORREF(0), 255, LWA_ALPHA)?;
+        let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+        SetWindowPos(black, Some(wall), 0, 0, 0, 0, flags)?;
+        Ok(black)
+    }
+}
+
 /// Places `hwnd` behind the icons across all monitors, still hidden.
 pub fn embed(hwnd: HWND, area: Rect) -> Result<()> {
     let (parent, in_front) = find_host()?;
@@ -150,14 +232,14 @@ pub fn embed(hwnd: HWND, area: Rect) -> Result<()> {
     }
 }
 
-/// Is no part of the desktop visible on any monitor?
-pub fn all_covered(monitors: &[Monitor]) -> bool {
+/// For each monitor: is no part of its desktop visible?
+pub fn covered(monitors: &[Monitor]) -> Vec<bool> {
     struct Search {
         /// The areas still visible, per monitor.
         open: Vec<(i64, Vec<Rect>)>,
     }
     unsafe extern "system" fn visit(hwnd: HWND, search: LPARAM) -> BOOL {
-        // SAFETY: `search` points to the structure in `all_covered`.
+        // SAFETY: `search` points to the structure in `covered`.
         let search = unsafe { &mut *(search.0 as *mut Search) };
         if let Some(rect) = opaque_bounds(hwnd) {
             for (_, open) in &mut search.open {
@@ -169,9 +251,6 @@ pub fn all_covered(monitors: &[Monitor]) -> bool {
             .iter()
             .all(|(total, open)| is_covered(*total, open));
         (!done).into()
-    }
-    if monitors.is_empty() {
-        return true;
     }
     let mut search = Search {
         open: monitors
@@ -186,7 +265,36 @@ pub fn all_covered(monitors: &[Monitor]) -> bool {
     search
         .open
         .iter()
-        .all(|(total, open)| is_covered(*total, open))
+        .map(|(total, open)| is_covered(*total, open))
+        .collect()
+}
+
+fn is_desktop(hwnd: HWND) -> bool {
+    let mut class = [0u16; 16];
+    // SAFETY: `class` is writable.
+    let len = unsafe { GetClassNameW(hwnd, &mut class) } as usize;
+    ["Progman", "WorkerW"]
+        .iter()
+        .any(|c| c.encode_utf16().eq(class[..len].iter().copied()))
+}
+
+/// Is the active program a game or video that fills a whole monitor?
+pub fn fullscreen_app(monitors: &[Monitor]) -> bool {
+    // SAFETY: queries only; stale handles return errors.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        let mut rect = RECT::default();
+        if hwnd.is_invalid()
+            || is_desktop(hwnd)
+            || IsZoomed(hwnd).as_bool()
+            || !IsWindowVisible(hwnd).as_bool()
+            || GetWindowRect(hwnd, &mut rect).is_err()
+        {
+            return false;
+        }
+        let rect = Rect::from(rect);
+        monitors.iter().any(|m| m.bounds == rect)
+    }
 }
 
 /// Thin edges and rounded window corners do not count as visible desktop.
@@ -218,12 +326,7 @@ fn opaque_bounds(hwnd: HWND) -> Option<Rect> {
         if cloaked != 0 {
             return None;
         }
-        let mut class = [0u16; 16];
-        let len = GetClassNameW(hwnd, &mut class) as usize;
-        if ["Progman", "WorkerW"]
-            .iter()
-            .any(|c| c.encode_utf16().eq(class[..len].iter().copied()))
-        {
+        if is_desktop(hwnd) {
             return None;
         }
         let mut rect = RECT::default();
@@ -344,6 +447,7 @@ mod tests {
     #[test]
     fn bounding_handles_monitors_left_of_the_primary() {
         let m = |x| Monitor {
+            id: String::new(),
             bounds: Rect {
                 x,
                 y: 0,

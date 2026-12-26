@@ -4,80 +4,68 @@
 //! The downloaded setup then installs itself (`setup::install_update`), so every version brings its
 //! own installation steps.
 
-use std::ffi::c_void;
 use std::fmt::Write;
 use std::fs;
 use std::process::Command;
 
-use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
-use windows::core::{Error, HSTRING, PCWSTR, Result, w};
 
-use crate::{library, ui};
+use crate::{library, net};
 
-const API: PCWSTR = w!("api.github.com");
-const DOWNLOADS: PCWSTR = w!("github.com");
 const REPOSITORY: &str = "StrongeGurke/FrameLite";
 const SETUP: &str = "frame-lite-setup.exe";
-/// Without an answer for this long, the attempt is over.
-const TIMEOUT_MS: i32 = 15_000;
-/// Many times the real size; only stops an endless answer.
-const SIZE_LIMIT: usize = 32 << 20;
 
 type Version = [u32; 3];
 
-struct Release {
+pub struct Release {
     version: Version,
     /// Lower-case hexadecimal digits.
     sha256: String,
 }
 
-/// Looks for a new version and installs it. `quiet`: without asking and without any message.
-pub fn check(quiet: bool) {
-    let say = |text: &str| {
-        if !quiet {
-            ui::message(None, text, &["OK"]);
-        }
-    };
-    let current = env!("CARGO_PKG_VERSION");
-    let release = match latest() {
-        Ok(release) => release,
-        Err(e) => {
-            return say(&format!(
-                "Could not check for updates.\n\nPlease check your internet connection and try \
-                 again later.\n\n{e}"
-            ));
-        }
-    };
-    if Some(release.version) <= parse_version(current) {
-        return say(&format!(
-            "FrameLite is up to date.\n\nInstalled version: {current}"
-        ));
+impl Release {
+    pub fn name(&self) -> String {
+        let [major, minor, patch] = self.version;
+        format!("{major}.{minor}.{patch}")
     }
-    let version = version_text(release.version);
-    let question = format!(
-        "FrameLite {version} is available. You have {current}.\n\nInstalling it takes a few seconds \
-         and keeps your settings."
-    );
-    if !quiet && !ui::message(None, &question, &["&Install", "Later"]) {
-        return;
-    }
-    if let Err(e) = download(&release, &version, quiet) {
-        say(&format!("The update could not be downloaded.\n\n{e}"));
+
+    fn setup(&self) -> String {
+        let name = self.name();
+        format!("https://github.com/{REPOSITORY}/releases/download/v{name}/{SETUP}")
     }
 }
 
-fn latest() -> std::result::Result<Release, String> {
-    let json = get(API, &format!("/repos/{REPOSITORY}/releases/latest"))?;
+/// The page that says what is new in a version.
+pub fn notes(version: &str) -> String {
+    format!("https://github.com/{REPOSITORY}/releases/tag/v{version}")
+}
+
+/// The newest release, if it is newer than this program.
+pub fn newer() -> Result<Option<Release>, String> {
+    let release = latest()?;
+    let current = parse_version(env!("CARGO_PKG_VERSION"));
+    Ok(Some(release).filter(|r| Some(r.version) > current))
+}
+
+/// Looks for a new version and installs it without any question or message.
+pub fn install_quietly() {
+    if let Ok(Some(release)) = newer() {
+        let _ = install(&release, true);
+    }
+}
+
+fn latest() -> Result<Release, String> {
+    let api = format!("https://api.github.com/repos/{REPOSITORY}/releases/latest");
+    let json = net::file(&api).map_err(|e| format!("Could not ask GitHub. {e}"))?;
     parse_release(&String::from_utf8_lossy(&json))
         .ok_or_else(|| "GitHub sent an unexpected answer.".to_owned())
 }
 
-fn download(release: &Release, version: &str, quiet: bool) -> std::result::Result<(), String> {
-    let path = format!("/{REPOSITORY}/releases/download/v{version}/{SETUP}");
-    let program = get(DOWNLOADS, &path)?;
+/// Downloads the setup and starts it. It ends this program and installs itself.
+pub fn install(release: &Release, quiet: bool) -> Result<(), String> {
+    let program = net::file(&release.setup()).map_err(|e| format!("Download failed. {e}"))?;
     if sha256(&program).as_ref() != Some(&release.sha256) {
-        return Err("The file arrived damaged.".to_owned());
+        return Err("The file arrived damaged. Please try again.".to_owned());
     }
     let dir = library::update_dir();
     let file = dir.join(SETUP);
@@ -85,7 +73,7 @@ fn download(release: &Release, version: &str, quiet: bool) -> std::result::Resul
         fs::create_dir_all(&dir)?;
         fs::write(&file, &program)?;
         Command::new(&file)
-            .args(["--install-update", version])
+            .args(["--install-update", &release.name()])
             .args(quiet.then_some("--quiet"))
             .current_dir(std::env::temp_dir())
             .spawn()
@@ -99,10 +87,6 @@ fn parse_version(text: &str) -> Option<Version> {
     let mut next = || parts.next()?.parse().ok();
     let version = [next()?, next()?, next()?];
     parts.next().is_none().then_some(version)
-}
-
-fn version_text([major, minor, patch]: Version) -> String {
-    format!("{major}.{minor}.{patch}")
 }
 
 fn parse_release(json: &str) -> Option<Release> {
@@ -131,92 +115,6 @@ fn sha256(data: &[u8]) -> Option<String> {
             text
         })
     })
-}
-
-struct Handle(*mut c_void);
-
-impl Handle {
-    /// Must be called right after the function that returned `raw`.
-    fn new(raw: *mut c_void) -> Result<Self> {
-        if raw.is_null() {
-            return Err(Error::from_win32());
-        }
-        Ok(Self(raw))
-    }
-}
-
-impl Drop for Handle {
-    fn drop(&mut self) {
-        // SAFETY: a valid handle that only we own.
-        unsafe {
-            let _ = WinHttpCloseHandle(self.0);
-        }
-    }
-}
-
-/// Loads a file over HTTPS. WinHTTP checks the certificate, uses the proxy settings of Windows and
-/// follows redirects, but never to an unencrypted address.
-fn get(host: PCWSTR, path: &str) -> std::result::Result<Vec<u8>, String> {
-    let (status, body) = request(host, path).map_err(|e| {
-        let code = e.code().0 & 0xffff;
-        format!("Connection error {code}")
-    })?;
-    match status {
-        200 => Ok(body),
-        _ => Err(format!("GitHub answered with error {status}.")),
-    }
-}
-
-fn request(host: PCWSTR, path: &str) -> Result<(u32, Vec<u8>)> {
-    const HTTPS: u16 = 443;
-    // SAFETY: all texts and buffers live through the calls; the handles close in reverse order.
-    unsafe {
-        let none = PCWSTR::null();
-        let session = Handle::new(WinHttpOpen(
-            w!("FrameLite"),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            none,
-            none,
-            0,
-        ))?;
-        WinHttpSetTimeouts(session.0, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS)?;
-        let connection = Handle::new(WinHttpConnect(session.0, host, HTTPS, 0))?;
-        let request = Handle::new(WinHttpOpenRequest(
-            connection.0,
-            w!("GET"),
-            &HSTRING::from(path),
-            none,
-            none,
-            std::ptr::null(),
-            WINHTTP_FLAG_SECURE,
-        ))?;
-        WinHttpSendRequest(request.0, None, None, 0, 0, 0)?;
-        WinHttpReceiveResponse(request.0, std::ptr::null_mut())?;
-
-        let mut status = 0u32;
-        let mut size = size_of_val(&status) as u32;
-        WinHttpQueryHeaders(
-            request.0,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            none,
-            Some((&raw mut status).cast()),
-            &mut size,
-            std::ptr::null_mut(),
-        )?;
-
-        let mut body = Vec::new();
-        let mut buffer = vec![0u8; 64 << 10];
-        while body.len() < SIZE_LIMIT {
-            let mut read = 0;
-            let room = buffer.len() as u32;
-            WinHttpReadData(request.0, buffer.as_mut_ptr().cast(), room, &mut read)?;
-            if read == 0 {
-                break;
-            }
-            body.extend_from_slice(&buffer[..read as usize]);
-        }
-        Ok((status, body))
-    }
 }
 
 #[cfg(test)]
@@ -256,13 +154,8 @@ mod tests {
     #[ignore]
     fn the_latest_release_can_be_downloaded() {
         let release = latest().unwrap();
-        let version = version_text(release.version);
-        let path = format!("/{REPOSITORY}/releases/download/v{version}/{SETUP}");
-        assert_eq!(
-            sha256(&get(DOWNLOADS, &path).unwrap()),
-            Some(release.sha256)
-        );
-        assert!(get(API, "/repos/StrongeGurke/does-not-exist").is_err());
+        let program = net::file(&release.setup()).unwrap();
+        assert_eq!(sha256(&program), Some(release.sha256));
     }
 
     #[test]

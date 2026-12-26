@@ -5,7 +5,7 @@
 
 use std::mem::ManuallyDrop;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{HANDLE, HWND, RECT};
@@ -22,7 +22,8 @@ use windows::core::{Error, Interface, Owned, Result};
 
 use crate::desktop::{Monitor, Rect};
 use crate::frames::{Format, Frames};
-use crate::video::{self, Gpu};
+use crate::settings::Fit;
+use crate::video::Gpu;
 
 /// How many frames are prepared in one go. Fewer wake-ups mean less CPU, but every picture takes
 /// up graphics memory.
@@ -228,6 +229,12 @@ impl Player {
         self.feed
     }
 
+    /// The time in the video that is on screen right now, in seconds.
+    pub fn time(&self) -> f64 {
+        let waiting = self.time_of(self.queued).saturating_sub(clock()) as f64 / 1e7;
+        (f64::from(self.feed) * 1000.0 / f64::from(self.frames.format.millifps) - waiting).max(0.0)
+    }
+
     /// After a pause, playback continues with the next frame without catching up.
     pub fn resume(&mut self) {
         // After a very short one, frames are still waiting and simply go on.
@@ -422,18 +429,32 @@ fn set_output(decoder: &IMFTransform) -> Result<()> {
     Ok(())
 }
 
-/// What Windows shows in the wallpaper window. It outlives the player: when the GPU is released, the
+/// What Windows shows in the wallpaper window. It outlives the players: when the GPU is released, the
 /// last picture stays on screen instead of the normal Windows wallpaper flashing up.
 pub struct Stage {
     // Order = release order.
-    images: Vec<(IDCompositionVisual, Rect)>,
+    screens: Vec<Screen>,
     _target: IDCompositionTarget,
     device: IDCompositionDevice,
+    fit: Fit,
+    /// When the pictures that were faded over can go.
+    settle_at: Option<Instant>,
 }
 
+/// One monitor with its own position and crop.
+struct Screen {
+    area: Rect,
+    frame: IDCompositionVisual,
+    /// The current picture and its size.
+    image: Option<(IDCompositionVisual, (u32, u32))>,
+    /// The one before, while the current one fades in over it.
+    old: Option<IDCompositionVisual>,
+}
+
+const FADE: Duration = Duration::from_millis(700);
+
 impl Stage {
-    /// One picture per monitor: same content, but each monitor has its own position and crop.
-    pub fn new(hwnd: HWND, monitors: &[Monitor]) -> Result<Self> {
+    pub fn new(hwnd: HWND, monitors: &[Monitor], fit: Fit) -> Result<Self> {
         let left = monitors.iter().map(|m| m.bounds.x).min().unwrap_or(0);
         let top = monitors.iter().map(|m| m.bounds.y).min().unwrap_or(0);
         // SAFETY: ordinary COM calls; the window belongs to this process.
@@ -441,7 +462,7 @@ impl Stage {
             let device: IDCompositionDevice = DCompositionCreateDevice(None::<&IDXGIDevice>)?;
             let target = device.CreateTargetForHwnd(hwnd, true)?;
             let root = device.CreateVisual()?;
-            let mut images = Vec::new();
+            let mut screens = Vec::new();
             for area in monitors.iter().map(|m| m.bounds) {
                 let frame = device.CreateVisual()?;
                 frame.SetOffsetX2((area.x - left) as f32)?;
@@ -452,41 +473,138 @@ impl Stage {
                     right: area.w as f32,
                     bottom: area.h as f32,
                 })?;
-                let image = device.CreateVisual()?;
-                image.SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR)?;
-                frame.AddVisual(&image, false, None)?;
                 root.AddVisual(&frame, false, None)?;
-                images.push((image, area));
+                screens.push(Screen {
+                    area,
+                    frame,
+                    image: None,
+                    old: None,
+                });
             }
             target.SetRoot(&root)?;
             Ok(Self {
-                images,
+                screens,
                 _target: target,
                 device,
+                fit,
+                settle_at: None,
             })
         }
     }
 
-    /// Replaces what is on screen with the pictures of `player`, on all monitors at once.
-    pub fn show(&self, player: &Player) -> Result<()> {
+    /// Shows the pictures of `player` on these monitors, all at once. `fade`: over the old ones.
+    pub fn show(&mut self, player: &Player, monitors: &[usize], fade: bool) -> Result<()> {
         let Format { width, height, .. } = player.frames.format;
         // SAFETY: ordinary COM calls on live objects.
         unsafe {
             let content = self
                 .device
                 .CreateSurfaceFromHandle(*player.surface_handle)?;
-            for (image, area) in &self.images {
-                let scale = video::cover(width, height, *area) as f32;
+            let effect = fade.then(|| self.fade_in()).transpose()?;
+            for &i in monitors {
+                let screen = &mut self.screens[i];
+                let image = self.device.CreateVisual()?;
+                image.SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR)?;
                 image.SetContent(&content)?;
-                image.SetTransform2(&Matrix3x2 {
-                    M11: scale,
-                    M22: scale,
-                    M31: (area.w as f32 - width as f32 * scale) / 2.0,
-                    M32: (area.h as f32 - height as f32 * scale) / 2.0,
-                    ..Default::default()
-                })?;
+                place(&image, (width, height), screen.area, self.fit)?;
+                if let Some(old) = screen.old.take() {
+                    screen.frame.RemoveVisual(&old)?;
+                }
+                let old = screen.image.take().map(|(old, _)| old);
+                screen.frame.AddVisual(&image, true, old.as_ref())?;
+                match (&effect, old) {
+                    (Some(effect), Some(old)) => {
+                        image.SetEffect(effect)?;
+                        screen.old = Some(old);
+                        self.settle_at = Some(Instant::now() + FADE + Duration::from_millis(50));
+                    }
+                    (_, Some(old)) => screen.frame.RemoveVisual(&old)?,
+                    _ => {}
+                }
+                screen.image = Some((image, (width, height)));
             }
             self.device.Commit()
         }
+    }
+
+    unsafe fn fade_in(&self) -> Result<IDCompositionEffectGroup> {
+        // SAFETY: ordinary COM calls on live objects.
+        unsafe {
+            let curve = self.device.CreateAnimation()?;
+            let t = FADE.as_secs_f32();
+            // 3t² - 2t³: starts and ends gently.
+            curve.AddCubic(0.0, 0.0, 0.0, 3.0 / (t * t), -2.0 / (t * t * t))?;
+            curve.End(f64::from(t), 1.0)?;
+            let effect = self.device.CreateEffectGroup()?;
+            effect.SetOpacity(&curve)?;
+            Ok(effect)
+        }
+    }
+
+    /// Removes what has been faded over, so Windows has less to compose. Says when to come back.
+    pub fn settle(&mut self) -> Option<Instant> {
+        let at = self.settle_at?;
+        if Instant::now() < at {
+            return Some(at);
+        }
+        self.settle_at = None;
+        // SAFETY: ordinary COM calls; if one fails, the picture is merely composed less efficiently.
+        unsafe {
+            for screen in &mut self.screens {
+                if let Some(old) = screen.old.take() {
+                    let _ = screen.frame.RemoveVisual(&old);
+                    if let Some((image, _)) = &screen.image {
+                        let _ = image.SetEffect(None::<&IDCompositionEffect>);
+                    }
+                }
+            }
+            let _ = self.device.Commit();
+        }
+        None
+    }
+
+    pub fn set_fit(&mut self, fit: Fit) -> Result<()> {
+        self.fit = fit;
+        for screen in &self.screens {
+            if let Some((image, size)) = &screen.image {
+                place(image, *size, screen.area, fit)?;
+            }
+        }
+        // SAFETY: ordinary COM call.
+        unsafe { self.device.Commit() }
+    }
+
+    /// Takes the picture off these monitors.
+    pub fn clear(&mut self, monitors: &[usize]) {
+        // SAFETY: ordinary COM calls on live objects.
+        unsafe {
+            for &i in monitors {
+                let screen = &mut self.screens[i];
+                screen.image = None;
+                screen.old = None;
+                let _ = screen.frame.RemoveAllVisuals();
+            }
+            let _ = self.device.Commit();
+        }
+    }
+}
+
+fn place(image: &IDCompositionVisual, size: (u32, u32), area: Rect, fit: Fit) -> Result<()> {
+    let (w, h) = (f64::from(size.0), f64::from(size.1));
+    let (x, y) = (f64::from(area.w) / w, f64::from(area.h) / h);
+    let (x, y) = match fit {
+        Fit::Fill => (x.max(y), x.max(y)),
+        Fit::Whole => (x.min(y), x.min(y)),
+        Fit::Stretch => (x, y),
+    };
+    // SAFETY: ordinary COM call.
+    unsafe {
+        image.SetTransform2(&Matrix3x2 {
+            M11: x as f32,
+            M22: y as f32,
+            M31: ((f64::from(area.w) - w * x) / 2.0) as f32,
+            M32: ((f64::from(area.h) - h * y) / 2.0) as f32,
+            ..Default::default()
+        })
     }
 }

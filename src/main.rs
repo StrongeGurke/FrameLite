@@ -1,28 +1,34 @@
 #![windows_subsystem = "windows"]
 //! FrameLite: video wallpapers behind the desktop icons, using as little CPU and RAM as possible.
+//!
+//! One file, several processes: the player runs all the time and stays small. The window (`app`),
+//! conversion and updates run in processes of their own, so their memory does not linger.
 
+mod app;
+mod audio;
 mod desktop;
+mod engine;
 mod frames;
 mod library;
+mod menus;
+mod net;
 mod optimize;
 mod player;
+mod settings;
 mod setup;
+mod steam;
 mod tray;
-mod ui;
 mod update;
 mod video;
 
 use std::cell::RefCell;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::*;
-use windows::Win32::Media::MediaFoundation::{
-    MF_E_NOT_FOUND, MF_VERSION, MFSTARTUP_LITE, MFStartup,
-};
+use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_LITE, MFStartup};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -33,331 +39,41 @@ use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{Error, HRESULT, PCWSTR, Result, w};
+use windows::core::{PCWSTR, Result, w};
 
-use desktop::{Monitor, Rect};
-use frames::Frames;
-use player::{Player, Stage};
+use desktop::Rect;
+use engine::*;
+use library::Selection;
+use settings::Settings;
 
-/// How often to check whether windows cover the desktop. Events report most changes at once.
-const COVER_CHECK: Duration = Duration::from_secs(1);
-/// How long the GPU stays in use after being covered, so quick window switching does not flicker.
-const RELEASE_AFTER: Duration = Duration::from_secs(5);
-const RETRY: Duration = Duration::from_secs(3);
-const CONVERTER_CHECK: Duration = Duration::from_millis(250);
-
-const WM_RELOAD: u32 = WM_APP + 2;
-/// Answers with the state as bits, for `--status`.
+/// Selection or settings have changed.
+pub const WM_RELOAD: u32 = WM_APP + 2;
+/// Answers with the state as bits, see `Flag`.
 const WM_STATUS: u32 = WM_APP + 3;
-/// The Start menu entry opens the same menu as the tray icon.
-const WM_MENU: u32 = WM_APP + 4;
+/// Pauses (1) or continues (0).
+pub const WM_PAUSE: u32 = WM_APP + 5;
+/// Shows another wallpaper from the library.
+pub const WM_NEXT: u32 = WM_APP + 6;
 const MENU_TIMER: usize = 1;
 const UPDATE_TIMER: usize = 2;
+const SHUFFLE_TIMER: usize = 3;
 /// The first search for updates waits until Windows has settled down after signing in.
 const FIRST_UPDATE_CHECK_MS: u32 = 60_000;
 const UPDATE_CHECK_MS: u32 = 6 * 60 * 60 * 1000;
-/// The bit for "Paused" in the answer to `WM_STATUS`.
-const PAUSED_BIT: isize = 1 << 3;
+/// While the window is open, an update would close it, so it waits.
+const UPDATE_POSTPONED_MS: u32 = 10 * 60 * 1000;
 
-// The window procedure and hooks only set these flags; the work happens in `App::tick`.
-static CHECK_COVER: AtomicBool = AtomicBool::new(true);
-static REBUILD: AtomicBool = AtomicBool::new(false);
-static RELOAD: AtomicBool = AtomicBool::new(false);
-static LOCKED: AtomicBool = AtomicBool::new(false);
-static DISPLAY_OFF: AtomicBool = AtomicBool::new(false);
-static SAVER: AtomicBool = AtomicBool::new(false);
+const CONTROL_CLASS: PCWSTR = w!("frame-lite-control");
+
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 thread_local! {
-    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    static ENGINE: RefCell<Option<Engine>> = const { RefCell::new(None) };
 }
 
-struct App {
-    // The stage draws into the window, so it goes first.
-    stage: Option<Stage>,
-    wall: Option<HWND>,
-    monitors: Vec<Monitor>,
-    /// The selected video.
-    source: Option<PathBuf>,
-    player: Option<Player>,
-    /// `player` still shows the previous wallpaper.
-    outdated: bool,
-    /// Frame number to continue from after the GPU was released.
-    position: u32,
-    running: bool,
-    user_paused: bool,
-    covered: bool,
-    next_check: Instant,
-    hidden_since: Option<Instant>,
-    retry_at: Option<Instant>,
-    /// Failed attempts in a row.
-    failures: u32,
-    converter: Option<Child>,
-    /// Trims memory once, when everything is running after a start.
-    trim_at: Option<Instant>,
-}
-
-impl App {
-    fn new() -> Self {
-        let mut app = Self {
-            stage: None,
-            wall: None,
-            monitors: desktop::monitors(),
-            source: None,
-            player: None,
-            outdated: false,
-            position: 0,
-            running: false,
-            user_paused: false,
-            covered: false,
-            next_check: Instant::now(),
-            hidden_since: None,
-            retry_at: None,
-            failures: 0,
-            converter: None,
-            trim_at: None,
-        };
-        app.load();
-        app
-    }
-
-    fn load(&mut self) {
-        let video = library::load_selection()
-            .and_then(|p| library::resolve(&p))
-            .map(|w| w.video);
-        if video != self.source {
-            self.source = video;
-            self.stop_converter();
-            self.position = 0;
-            // The old wallpaper keeps playing until the new one is prepared.
-            self.outdated = true;
-        }
-        self.user_paused = false;
-        self.retry_at = None;
-        self.failures = 0;
-    }
-
-    fn status(&self) -> isize {
-        let flags = [
-            self.source.is_some(),
-            self.player.is_some(),
-            self.running,
-            self.user_paused,
-            self.covered,
-            LOCKED.load(Relaxed),
-            DISPLAY_OFF.load(Relaxed),
-            SAVER.load(Relaxed),
-            self.converter.is_some(),
-        ];
-        let bits = flags
-            .iter()
-            .enumerate()
-            .map(|(i, &on)| isize::from(on) << i);
-        bits.sum::<isize>() | 1 << 16
-    }
-
-    fn stop_converter(&mut self) {
-        if let Some(child) = self.converter.take() {
-            library::cancel_conversion(child);
-        }
-    }
-
-    /// Releases the decoder, textures and GPU device. The last picture stays on screen.
-    fn release(&mut self) {
-        if let Some(player) = self.player.take()
-            && !self.outdated
-        {
-            self.position = player.position();
-        }
-        self.running = false;
-        trim_memory();
-    }
-
-    /// Starts over with window and monitors; the player starts on the next `tick`.
-    fn rebuild(&mut self) {
-        self.release();
-        self.stage = None;
-        if let Some(wall) = self.wall.take() {
-            // SAFETY: our own window; if Explorer already destroyed it, the call merely fails.
-            unsafe {
-                let _ = DestroyWindow(wall);
-            }
-        }
-        self.monitors = desktop::monitors();
-        CHECK_COVER.store(true, Relaxed);
-    }
-
-    /// Explorer restarting, driver update, missing file: try again later, less and less often.
-    fn fail(&mut self, what: &str, error: &windows::core::Error) -> Option<Instant> {
-        log_error(what, error);
-        self.rebuild();
-        // 3 s, 6 s, 12 s ... up to about 13 minutes: an unreadable video must not keep the GPU busy.
-        self.retry_at = Some(Instant::now() + RETRY * (1 << self.failures.min(8)));
-        self.failures += 1;
-        self.retry_at
-    }
-
-    /// Does whatever is due and says when to continue. `None`: not before the next event.
-    fn tick(&mut self) -> Option<Instant> {
-        if RELOAD.swap(false, Relaxed) {
-            self.load();
-        }
-        if REBUILD.swap(false, Relaxed) {
-            self.rebuild();
-            // The situation has changed, so do not wait out an earlier failure.
-            self.retry_at = None;
-            self.failures = 0;
-        }
-        self.source.as_ref()?;
-
-        let now = Instant::now();
-        let off = LOCKED.load(Relaxed) || DISPLAY_OFF.load(Relaxed) || SAVER.load(Relaxed);
-        if !off && (CHECK_COVER.swap(false, Relaxed) || now >= self.next_check) {
-            self.covered = desktop::all_covered(&self.monitors);
-            self.next_check = now + COVER_CHECK;
-        }
-        if off || self.covered {
-            return self.hidden(now, off);
-        }
-        if self.user_paused && self.stage.is_some() && !self.outdated {
-            return self.hidden(now, true);
-        }
-        self.hidden_since = None;
-
-        let mut wake = None;
-        if self.player.is_none() || self.outdated {
-            if let Some(at) = self.retry_at.filter(|&at| now < at) {
-                wake = Some(at);
-            } else {
-                match self.start() {
-                    Ok(true) => {
-                        self.retry_at = None;
-                        self.failures = 0;
-                    }
-                    Ok(false) => {
-                        wake = Some(now + CONVERTER_CHECK);
-                        self.retry_at = wake;
-                    }
-                    Err(e) => return self.fail("Start", &e),
-                }
-            }
-        }
-        if self.user_paused {
-            return wake.or_else(|| self.hidden(now, true));
-        }
-        let Some(player) = self.player.as_mut() else {
-            return wake;
-        };
-        if !self.running {
-            self.running = true;
-            player.resume();
-        }
-        if player.wait().is_zero()
-            && let Err(e) = player.advance()
-        {
-            return self.fail("Playback", &e);
-        }
-        let due = Instant::now() + player.wait();
-        if self.trim_at.is_some_and(|at| now >= at) {
-            self.trim_at = None;
-            trim_memory();
-        }
-        Some(due)
-    }
-
-    /// Nobody can see the wallpaper, or it is paused: stop at once, release the GPU a little later.
-    /// `off`: there is no need to check whether it is still covered.
-    fn hidden(&mut self, now: Instant, off: bool) -> Option<Instant> {
-        self.running = false;
-        // When the display is off, Windows reports it turning back on.
-        let poll = (!off).then_some(self.next_check);
-        let release_at = *self.hidden_since.get_or_insert(now) + RELEASE_AFTER;
-        if self.player.is_none() {
-            return poll;
-        }
-        if now >= release_at {
-            self.release();
-            return poll;
-        }
-        Some(poll.map_or(release_at, |p| p.min(release_at)))
-    }
-
-    /// Starts the selected wallpaper. `false`: it is still being prepared.
-    fn start(&mut self) -> Result<bool> {
-        let source = self.source.clone().ok_or_else(Error::empty)?;
-        let areas: Vec<_> = self.monitors.iter().map(|m| m.bounds).collect();
-        let file = video::cached_path(&source, &areas).ok_or(MF_E_NOT_FOUND)?;
-        if let Some(child) = &mut self.converter {
-            let Some(status) = child.try_wait()? else {
-                return Ok(false);
-            };
-            self.converter = None;
-            if !status.success() {
-                return Err(HRESULT(status.code().unwrap_or(-1)).into());
-            }
-        }
-        if Frames::open(&file).is_err() {
-            self.converter = Some(spawn_converter(&source, &file, &areas)?);
-            return Ok(false);
-        }
-
-        // SAFETY: query only.
-        let exists = |&w: &HWND| unsafe { IsWindow(Some(w)) }.as_bool();
-        let wall = match self.wall.filter(exists) {
-            Some(wall) => wall,
-            None => {
-                let style = WS_EX_NOREDIRECTIONBITMAP
-                    | WS_EX_NOACTIVATE
-                    | WS_EX_TOOLWINDOW
-                    | WS_EX_TRANSPARENT;
-                self.stage = None;
-                let wall = create_window(w!("frame-lite-wallpaper"), style)?;
-                self.wall = Some(wall);
-                desktop::embed(wall, desktop::bounding(&self.monitors))?;
-                wall
-            }
-        };
-        let stage = match self.stage.take() {
-            Some(stage) => stage,
-            None => Stage::new(wall, &self.monitors)?,
-        };
-        let stage = self.stage.insert(stage);
-        let mut player = Player::new(&file, self.position)?;
-        // The new pictures replace the old ones only when they are ready.
-        player.advance()?;
-        stage.show(&player)?;
-        self.player = Some(player);
-        self.outdated = false;
-        self.running = true;
-        // SAFETY: our own window.
-        unsafe {
-            let _ = ShowWindow(wall, SW_SHOWNOACTIVATE);
-        }
-        self.trim_at = Some(Instant::now() + Duration::from_secs(3));
-        Ok(true)
-    }
-}
-
-fn spawn_converter(source: &Path, dest: &Path, monitors: &[Rect]) -> std::io::Result<Child> {
-    Command::new(std::env::current_exe()?)
-        .arg("--optimize")
-        .args([source, dest])
-        .args(monitors.iter().map(|m| format!("{}x{}", m.w, m.h)))
-        .creation_flags(CREATE_NO_WINDOW.0 | BELOW_NORMAL_PRIORITY_CLASS.0)
-        .spawn()
-}
-
-/// Keeps only the last error; nothing is written during normal operation.
-fn log_error(what: &str, error: &windows::core::Error) {
-    let _ = std::fs::write(library::log_file(), format!("{what}: {error}\n"));
-}
-
-/// Gives back pages that were only needed during startup.
-fn trim_memory() {
-    // SAFETY: affects only our own process.
-    unsafe {
-        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
-    }
+/// Does nothing while the engine is busy further up the call stack.
+fn with_engine<T>(f: impl FnOnce(&mut Engine) -> T) -> Option<T> {
+    ENGINE.with(|cell| cell.try_borrow_mut().ok()?.as_mut().map(f))
 }
 
 fn create_window(class: PCWSTR, ex: WINDOW_EX_STYLE) -> Result<HWND> {
@@ -390,32 +106,42 @@ fn create_window(class: PCWSTR, ex: WINDOW_EX_STYLE) -> Result<HWND> {
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        tray::WM_TRAY if matches!(lp.0 as u32, WM_RBUTTONUP | WM_LBUTTONUP) => show_menu(hwnd),
-        WM_MENU => show_menu(hwnd),
-        WM_STATUS => {
-            let bits = APP.with(|app| {
-                app.try_borrow()
-                    .ok()
-                    .and_then(|a| a.as_ref().map(App::status))
-                    .unwrap_or(0)
-            });
-            return LRESULT(bits);
-        }
+        tray::WM_TRAY => match lp.0 as u32 {
+            WM_LBUTTONUP => spawn_self(&["--open"]),
+            WM_RBUTTONUP => show_menu(hwnd),
+            _ => {}
+        },
+        WM_STATUS => return LRESULT(with_engine(|e| e.status()).unwrap_or(0)),
         WM_RELOAD => RELOAD.store(true, Relaxed),
+        WM_PAUSE => {
+            with_engine(|e| e.user_paused = wp.0 != 0);
+        }
+        WM_NEXT => {
+            with_engine(Engine::shuffle);
+        }
         WM_DISPLAYCHANGE => REBUILD.store(true, Relaxed),
         WM_TIMER if wp.0 == MENU_TIMER => {
-            APP.with(|app| {
-                if let Ok(mut app) = app.try_borrow_mut() {
-                    app.as_mut().and_then(App::tick);
-                }
-            });
+            with_engine(Engine::tick);
         }
         WM_TIMER if wp.0 == UPDATE_TIMER => update_due(hwnd),
+        WM_TIMER if wp.0 == SHUFFLE_TIMER => {
+            with_engine(|e| {
+                // The timer stands still while the PC sleeps, and people change things by hand.
+                if e.shuffle_in() == Some(Duration::ZERO) {
+                    e.shuffle();
+                }
+                e.reschedule = true;
+            });
+        }
         WM_WTSSESSION_CHANGE => match wp.0 as u32 {
             WTS_SESSION_LOCK => LOCKED.store(true, Relaxed),
             WTS_SESSION_UNLOCK => LOCKED.store(false, Relaxed),
             _ => {}
         },
+        WM_POWERBROADCAST if wp.0 as u32 == PBT_APMPOWERSTATUSCHANGE => {
+            with_engine(Engine::power_changed);
+            return LRESULT(1);
+        }
         WM_POWERBROADCAST if wp.0 as u32 == PBT_POWERSETTINGCHANGE => {
             // SAFETY: for this message `lp` points to the structure.
             let setting = unsafe { &*(lp.0 as *const POWERBROADCAST_SETTING) };
@@ -453,21 +179,34 @@ unsafe extern "system" fn on_window_event(
     CHECK_COVER.store(true, Relaxed);
 }
 
-/// Dialogs and downloads run in a process of their own, so their memory does not linger.
-fn spawn_self(arg: &str) {
+pub fn spawn_self(args: &[&str]) {
+    // Otherwise the new process could not bring its window to the front.
+    // SAFETY: no pointers involved.
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
     if let Ok(exe) = std::env::current_exe() {
-        let _ = Command::new(exe).arg(arg).spawn();
+        let _ = Command::new(exe).args(args).spawn();
     }
 }
 
 fn update_due(hwnd: HWND) {
+    let open = app::window().is_some();
+    let next = if open {
+        UPDATE_POSTPONED_MS
+    } else {
+        UPDATE_CHECK_MS
+    };
     // SAFETY: our own window; replaces the timer that has just fired.
-    unsafe { SetTimer(Some(hwnd), UPDATE_TIMER, UPDATE_CHECK_MS, None) };
+    unsafe { SetTimer(Some(hwnd), UPDATE_TIMER, next, None) };
+    if open {
+        return;
+    }
     // Left over from the last update.
     let _ = std::fs::remove_dir_all(library::update_dir());
     // A copy that was started from somewhere else must not change the installed one.
-    if library::load_auto_update() && setup::is_installed() {
-        spawn_self("--auto-update");
+    if Settings::load().auto_update && setup::is_installed() {
+        spawn_self(&["--auto-update"]);
     }
 }
 
@@ -475,107 +214,121 @@ fn show_menu(hwnd: HWND) {
     // The menu runs its own message loop; the timer keeps the video going.
     // SAFETY: our own window.
     unsafe { SetTimer(Some(hwnd), MENU_TIMER, 10, None) };
-    let state = APP.with(|app| {
-        let app = app.try_borrow().ok()?;
-        app.as_ref().map(|a| (a.source.clone(), a.user_paused))
-    });
-    let (current, paused) = state.unwrap_or_default();
-    let picked = tray::menu(hwnd, library::workshop_videos(), current.as_deref(), paused);
+    let paused = with_engine(|e| e.user_paused).unwrap_or(false);
+    let picked = tray::menu(hwnd, paused);
     // SAFETY: our own window.
     unsafe {
         let _ = KillTimer(Some(hwnd), MENU_TIMER);
     }
     match picked {
-        Some(tray::Command::Show(path)) => {
-            let _ = library::save_selection(&path);
-            RELOAD.store(true, Relaxed);
+        Some(tray::Command::Open) => spawn_self(&["--open"]),
+        Some(tray::Command::Next) => {
+            with_engine(Engine::shuffle);
         }
-        Some(tray::Command::OpenFile) => spawn_self("--pick"),
-        Some(tray::Command::CheckForUpdates) => spawn_self("--check-for-updates"),
-        Some(tray::Command::ToggleAutoUpdate) => {
-            let _ = library::save_auto_update(!library::load_auto_update());
+        Some(tray::Command::TogglePause) => {
+            with_engine(|e| e.user_paused = !paused);
         }
-        Some(tray::Command::TogglePause) => APP.with(|app| {
-            if let Ok(mut app) = app.try_borrow_mut()
-                && let Some(app) = app.as_mut()
-            {
-                app.user_paused = !app.user_paused;
-            }
-        }),
-        Some(tray::Command::ToggleAutostart) => tray::toggle_autostart(),
-        Some(tray::Command::ToggleDarkMode) => {
-            let on = !ui::dark_mode();
-            ui::set_dark_mode(on);
-            let _ = library::save_dark_mode(on);
-        }
-        // SAFETY: our own window.
-        Some(tray::Command::Quit) => unsafe {
-            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-        },
+        Some(tray::Command::Quit) => quit(),
         None => {}
     }
 }
 
-/// Saves the selection. A running FrameLite picks it up immediately.
-fn select(path: &Path) -> bool {
-    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
-    if library::resolve(&path).is_none() {
-        tray::error_box(&format!(
-            "This is not a video wallpaper:\n{}\n\nScene and web wallpapers are not supported.",
-            path.display()
-        ));
-        return false;
+/// Closes the window and the player.
+pub fn quit() {
+    for window in [app::window(), control_window()].into_iter().flatten() {
+        // SAFETY: our own windows; if one is already gone, the call merely fails.
+        unsafe {
+            let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
     }
-    library::save_selection(&path).is_ok()
 }
 
-fn notify_running(msg: u32) -> bool {
-    // SAFETY: finds and messages the control window of the running instance.
-    unsafe {
-        // Otherwise its menu could not come to the foreground.
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
-        FindWindowW(w!("frame-lite-control"), None)
-            .and_then(|w| PostMessageW(Some(w), msg, WPARAM(0), LPARAM(0)))
-            .is_ok()
+/// Saves the selection for all monitors. A running FrameLite picks it up immediately.
+fn select(path: &Path) -> bool {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    let Some(wallpaper) = library::resolve(&path) else {
+        app::message(
+            "Not a video wallpaper",
+            &format!(
+                "{}\nScene and web wallpapers are not supported.",
+                path.display()
+            ),
+            &["OK"],
+        );
+        return false;
+    };
+    let mut settings = Settings::load();
+    if wallpaper.workshop.is_none() && !settings.videos.contains(&wallpaper.video) {
+        settings.videos.push(wallpaper.video.clone());
+        let _ = settings.save();
     }
+    let selection = Selection {
+        everywhere: Some(wallpaper.video),
+        single: Vec::new(),
+    };
+    selection.save().is_ok()
+}
+
+/// The control window of the running player.
+pub fn control_window() -> Option<HWND> {
+    // SAFETY: query only.
+    unsafe { FindWindowW(CONTROL_CLASS, None) }.ok()
+}
+
+pub fn tell_player(msg: u32, value: usize) -> bool {
+    // SAFETY: messages the control window of the running instance.
+    control_window()
+        .is_some_and(|w| unsafe { PostMessageW(Some(w), msg, WPARAM(value), LPARAM(0)) }.is_ok())
 }
 
 /// The state of the running instance as bits, 0 if there is none.
-fn running_status() -> isize {
-    // SAFETY: queries the control window of the running instance.
-    unsafe {
-        FindWindowW(w!("frame-lite-control"), None)
-            .map_or(0, |w| SendMessageW(w, WM_STATUS, None, None).0)
+pub fn player_status() -> isize {
+    let mut status = 0usize;
+    if let Some(window) = control_window() {
+        // SAFETY: `status` is writable; a hanging player does not block us for long.
+        unsafe {
+            SendMessageTimeoutW(
+                window,
+                WM_STATUS,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                500,
+                Some(&mut status),
+            );
+        }
     }
+    status as isize
 }
 
 fn print_status() {
-    const NAMES: [&str; 9] = [
-        "Video selected",
-        "GPU in use",
-        "Playing",
-        "Paused",
-        "Covered",
-        "Locked",
-        "Display off",
-        "Energy saver",
-        "Preparing",
+    const NAMES: [(Flag, &str); 12] = [
+        (Flag::Selected, "Video selected"),
+        (Flag::GpuInUse, "GPU in use"),
+        (Flag::Playing, "Playing"),
+        (Flag::Paused, "Paused"),
+        (Flag::Covered, "Covered"),
+        (Flag::Fullscreen, "Full-screen app"),
+        (Flag::Locked, "Locked"),
+        (Flag::DisplayOff, "Display off"),
+        (Flag::EnergySaver, "Energy saver"),
+        (Flag::OnBattery, "On battery"),
+        (Flag::Preparing, "Preparing"),
+        (Flag::Failed, "Failed"),
     ];
     // As a windowed program FrameLite has no console of its own, so use the caller's.
     // SAFETY: fails harmlessly if the caller has no console or redirects the output.
     unsafe {
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
     }
-    let bits = running_status();
+    let status = player_status();
     let mut text = String::new();
-    if bits == 0 {
+    if status == 0 {
         text += "FrameLite is not running\n";
     } else {
-        for (i, name) in NAMES.iter().enumerate() {
-            text += &format!(
-                "{name}: {}\n",
-                if bits >> i & 1 == 1 { "yes" } else { "no" }
-            );
+        for (flag, name) in NAMES {
+            let on = if flag.is_in(status) { "yes" } else { "no" };
+            text += &format!("{name}: {on}\n");
         }
         if let Ok(error) = std::fs::read_to_string(library::log_file()) {
             text += &format!("Last error: {}\n", error.trim());
@@ -591,55 +344,57 @@ fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    let mut menu = false;
+    let has = |name: &str| args.iter().any(|a| a.as_os_str() == name);
     let mut paused = false;
     match args.first().and_then(|a| a.to_str()) {
         None if std::env::current_exe().is_ok_and(|exe| setup::is_setup(&exe)) => {
-            setup::run();
-            return;
+            return setup::run();
         }
-        Some("--uninstall") => {
-            setup::uninstall(args.iter().any(|a| a.as_os_str() == "--quiet"));
-            return;
-        }
+        Some("--uninstall") => return setup::uninstall(has("--quiet")),
         Some("--install-update") => {
-            let quiet = args.iter().any(|a| a.as_os_str() == "--quiet");
-            setup::install_update(args.get(1).and_then(|a| a.to_str()), quiet);
-            return;
+            let version = args.get(1).and_then(|a| a.to_str());
+            return setup::install_update(version, has("--quiet"));
         }
-        Some("--check-for-updates") => return update::check(false),
-        Some("--auto-update") => return update::check(true),
-        Some("--menu") => menu = true,
+        // "--menu" is what the shortcut of version 0.4.0 says.
+        Some("--open" | "--menu") => return app::run(app::Start::Library),
+        Some("--updated") => return app::run(app::Start::Updated),
+        Some("--check-for-updates") => return app::run(app::Start::Updates),
+        Some("--auto-update") => return update::install_quietly(),
         Some("--paused") => paused = true,
         Some("--optimize") => std::process::exit(optimize_command(&args[1..])),
-        Some("--pick") => {
-            if let Some(path) = tray::pick_file(None)
-                && select(&path)
-            {
-                notify_running(WM_RELOAD);
-            }
-            return;
-        }
-        Some("--status") => {
-            print_status();
-            return;
-        }
-        Some("--quit") => {
-            notify_running(WM_CLOSE);
-            return;
-        }
+        Some("--status") => return print_status(),
+        Some("--quit") => return quit(),
         Some(_) if !select(&args[0]) => return,
         _ => {}
     }
-    if notify_running(if menu { WM_MENU } else { WM_RELOAD }) {
+    if tell_player(WM_RELOAD, 0) || !be_the_only_one() {
         return;
     }
-    if let Err(e) = run(menu, paused) {
-        tray::error_box(&format!("FrameLite could not start:\n{e}"));
+    if let Err(e) = run(paused) {
+        app::message("FrameLite could not start", &e.to_string(), &["OK"]);
     }
 }
 
-fn start_media() -> Result<()> {
+/// Two starts at the same moment, for example by setup and window, must not end in two players.
+/// Returns false if there already is one, after telling it what has changed.
+fn be_the_only_one() -> bool {
+    // SAFETY: the handle stays open on purpose; Windows closes it when the process ends.
+    unsafe {
+        let mutex = CreateMutexW(None, false, w!("frame-lite-player"));
+        if mutex.is_err() || GetLastError() != ERROR_ALREADY_EXISTS {
+            return true;
+        }
+    }
+    for _ in 0..30 {
+        if tell_player(WM_RELOAD, 0) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+pub fn start_media() -> Result<()> {
     // SAFETY: once per process, before any other COM call.
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
@@ -648,7 +403,7 @@ fn start_media() -> Result<()> {
 }
 
 fn optimize_command(args: &[PathBuf]) -> i32 {
-    let [source, dest, sizes @ ..] = args else {
+    let [source, dest, max_fps, sizes @ ..] = args else {
         return 2;
     };
     let size = |arg: &PathBuf| {
@@ -660,16 +415,17 @@ fn optimize_command(args: &[PathBuf]) -> i32 {
             h: h.parse().ok()?,
         })
     };
+    let max_fps = max_fps.to_str().and_then(|n| n.parse().ok()).unwrap_or(30);
     let monitors: Vec<Rect> = sizes.iter().filter_map(size).collect();
-    match start_media().and_then(|()| optimize::run(source, dest, &monitors)) {
+    match start_media().and_then(|()| optimize::run(source, dest, &monitors, max_fps)) {
         Ok(()) => 0,
         Err(e) => e.code().0,
     }
 }
 
-fn run(menu: bool, paused: bool) -> Result<()> {
+fn run(paused: bool) -> Result<()> {
     start_media()?;
-    let control = create_window(w!("frame-lite-control"), WS_EX_TOOLWINDOW)?;
+    let control = create_window(CONTROL_CLASS, WS_EX_TOOLWINDOW)?;
     // SAFETY: all calls concern our own window or report events to this thread.
     unsafe {
         TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Relaxed);
@@ -704,14 +460,9 @@ fn run(menu: bool, paused: bool) -> Result<()> {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
     tray::add_icon(control);
-    let mut app = App::new();
-    app.user_paused = paused;
-    APP.with(|cell| *cell.borrow_mut() = Some(app));
+    ENGINE.with(|cell| *cell.borrow_mut() = Some(Engine::new(paused)));
     // SAFETY: a timer of our own window.
     unsafe { SetTimer(Some(control), UPDATE_TIMER, FIRST_UPDATE_CHECK_MS, None) };
-    if menu {
-        notify_running(WM_MENU);
-    }
 
     // SAFETY: the timer belongs to this loop and lives until the process ends.
     let timer = unsafe {
@@ -722,28 +473,37 @@ fn run(menu: bool, paused: bool) -> Result<()> {
             TIMER_ALL_ACCESS.0,
         )?
     };
+    let mut told = 0;
     loop {
         let mut msg = MSG::default();
-        // SAFETY: standard message loop. APP is not borrowed while it runs.
+        // SAFETY: standard message loop. The engine is not borrowed while it runs.
         unsafe {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_QUIT {
-                    APP.with(|app| {
-                        if let Some(mut app) = app.borrow_mut().take() {
-                            app.stop_converter();
-                            app.rebuild();
-                        }
-                    });
+                    if let Some(mut engine) = ENGINE.with(|cell| cell.borrow_mut().take()) {
+                        engine.stop();
+                    }
                     return Ok(());
                 }
                 DispatchMessageW(&msg);
             }
         }
-        let next = APP.with(|app| app.borrow_mut().as_mut().and_then(App::tick));
+        let next = with_engine(|engine| {
+            let next = engine.tick();
+            let status = engine.status();
+            if status != told || std::mem::take(&mut engine.news) {
+                told = status;
+                app::notify();
+            }
+            if std::mem::take(&mut engine.reschedule) {
+                schedule_shuffle(control, engine.shuffle_in());
+            }
+            next
+        });
         // SAFETY: `timer` is valid; this waits for it or for the next message.
         unsafe {
             let handles = [timer];
-            let handles = if let Some(at) = next {
+            let handles = if let Some(at) = next.flatten() {
                 let wait = at.saturating_duration_since(Instant::now()).as_nanos() / 100;
                 // Negative means relative to now.
                 SetWaitableTimer(timer, &-(wait.max(1) as i64), 0, None, None, false)?;
@@ -752,6 +512,21 @@ fn run(menu: bool, paused: bool) -> Result<()> {
                 &[]
             };
             MsgWaitForMultipleObjectsEx(Some(handles), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        }
+    }
+}
+
+fn schedule_shuffle(control: HWND, due: Option<Duration>) {
+    // SAFETY: a timer of our own window; setting it again replaces it.
+    unsafe {
+        match due {
+            Some(due) => {
+                let ms = due.as_millis().clamp(1000, 24 * 60 * 60 * 1000) as u32;
+                SetTimer(Some(control), SHUFFLE_TIMER, ms, None);
+            }
+            None => {
+                let _ = KillTimer(Some(control), SHUFFLE_TIMER);
+            }
         }
     }
 }

@@ -1,14 +1,19 @@
-//! Settings and the video wallpapers from the Steam Workshop.
+//! The files of FrameLite, the wallpapers on this PC, and which of them is shown where.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
 use windows::core::{HSTRING, w};
 
+use crate::settings::Settings;
+
 /// Prepared videos may take up this much space; beyond that the oldest are deleted.
-const CACHE_LIMIT: u64 = 1 << 30;
+const CACHE_LIMIT: u64 = 2 << 30;
 const VIDEO_EXTENSIONS: [&str; 7] = ["mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv"];
+
+// ---------------------------------------------------------------- Our own files
 
 fn env_dir(var: &str) -> PathBuf {
     let dir = PathBuf::from(std::env::var_os(var).unwrap_or_default()).join("frame-lite");
@@ -16,10 +21,23 @@ fn env_dir(var: &str) -> PathBuf {
     dir
 }
 
+pub fn config_dir() -> PathBuf {
+    env_dir("APPDATA")
+}
+
 pub fn cache_dir() -> PathBuf {
     let dir = env_dir("LOCALAPPDATA").join("cache");
     let _ = fs::create_dir_all(&dir);
     dir
+}
+
+/// Holds the downloaded setup until the next search. Does not exist by itself.
+pub fn update_dir() -> PathBuf {
+    env_dir("LOCALAPPDATA").join("update")
+}
+
+pub fn log_file() -> PathBuf {
+    env_dir("LOCALAPPDATA").join("last-error.txt")
 }
 
 /// Deletes settings and prepared videos when uninstalling.
@@ -29,20 +47,44 @@ pub fn remove_data() {
     }
 }
 
+/// Replaces a file in one go: readers in other processes never see half of it.
+pub fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
+    let new = path.with_extension(format!("{}.new", std::process::id()));
+    fs::write(&new, text)?;
+    fs::rename(&new, path).inspect_err(|_| {
+        let _ = fs::remove_file(&new);
+    })
+}
+
 /// Deletes the oldest prepared videos until the cache fits the limit again. `keep` always stays.
 pub fn trim_cache(keep: &Path) {
     trim_dir(&cache_dir(), keep, CACHE_LIMIT);
 }
 
-/// Ends an unfinished conversion and deletes the half-written files it leaves behind.
-pub fn cancel_conversion(mut converter: std::process::Child) {
+fn prepared_videos() -> impl Iterator<Item = fs::DirEntry> {
+    let files = fs::read_dir(cache_dir()).into_iter().flatten().flatten();
+    files.filter(|e| e.path().extension().is_some_and(|x| x == "flite"))
+}
+
+/// How many bytes the prepared videos take up.
+pub fn cache_size() -> u64 {
+    let sizes = prepared_videos().filter_map(|e| Some(e.metadata().ok()?.len()));
+    sizes.sum()
+}
+
+/// Deletes all prepared videos except the ones in `keep`.
+pub fn clear_cache(keep: &[PathBuf]) {
+    for file in prepared_videos().filter(|e| !keep.contains(&e.path())) {
+        let _ = fs::remove_file(file.path());
+    }
+}
+
+/// Ends an unfinished conversion to `dest` and deletes the half-written files it leaves behind.
+pub fn cancel_conversion(mut converter: std::process::Child, dest: &Path) {
     let _ = converter.kill();
     let _ = converter.wait();
-    for entry in fs::read_dir(cache_dir()).into_iter().flatten().flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.ends_with(".tmp") || name.ends_with(".tmp.mp4") {
-            let _ = fs::remove_file(entry.path());
-        }
+    for half in ["tmp", "tmp.mp4"] {
+        let _ = fs::remove_file(dest.with_extension(half));
     }
 }
 
@@ -70,59 +112,112 @@ fn trim_dir(dir: &Path, keep: &Path, limit: u64) {
     }
 }
 
-pub fn log_file() -> PathBuf {
-    env_dir("LOCALAPPDATA").join("last-error.txt")
+// ---------------------------------------------------------------- What is shown where
+
+/// Which wallpaper is on which monitor.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Selection {
+    /// For all monitors without a wallpaper of their own: a video or a Workshop folder.
+    pub everywhere: Option<PathBuf>,
+    /// Monitor (see `desktop::Monitor::id`) and wallpaper.
+    pub single: Vec<(String, PathBuf)>,
 }
 
-fn config_file() -> PathBuf {
-    env_dir("APPDATA").join("wallpaper.txt")
+fn selection_file() -> PathBuf {
+    config_dir().join("wallpaper.txt")
 }
 
-/// The saved path: a video or a Workshop folder.
-pub fn load_selection() -> Option<PathBuf> {
-    let text = fs::read_to_string(config_file()).ok()?;
-    let path = text.trim();
-    (!path.is_empty()).then(|| PathBuf::from(path))
+impl Selection {
+    pub fn load() -> Self {
+        fs::read_to_string(selection_file())
+            .map(|text| Self::parse(&text))
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        write_whole(&selection_file(), &self.text())
+    }
+
+    /// When the wallpaper was last changed.
+    pub fn changed() -> Option<SystemTime> {
+        fs::metadata(selection_file()).ok()?.modified().ok()
+    }
+
+    /// The first line is for all monitors, then one line per monitor: ID, tab, path.
+    fn parse(text: &str) -> Self {
+        let mut lines = text.lines();
+        let first = lines.next().unwrap_or("").trim();
+        let single = lines.filter_map(|line| {
+            let (id, path) = line.split_once('\t')?;
+            Some((id.to_owned(), PathBuf::from(path.trim())))
+        });
+        Self {
+            everywhere: (!first.is_empty()).then(|| PathBuf::from(first)),
+            single: single.collect(),
+        }
+    }
+
+    fn text(&self) -> String {
+        let everywhere = self.everywhere.as_deref().unwrap_or(Path::new(""));
+        let mut text = format!("{}\n", everywhere.display());
+        for (id, path) in &self.single {
+            text += &format!("{id}\t{}\n", path.display());
+        }
+        text
+    }
+
+    pub fn for_monitor(&self, id: &str) -> Option<&Path> {
+        let own = self.single.iter().find(|(monitor, _)| monitor == id);
+        own.map(|(_, path)| path)
+            .or(self.everywhere.as_ref())
+            .map(PathBuf::as_path)
+    }
+
+    /// Shows `path` on these monitors; `all` are the ones connected right now.
+    pub fn set(&mut self, path: &Path, monitors: &[String], all: &[String]) {
+        if all.iter().all(|id| monitors.contains(id)) {
+            // Also for monitors that are connected later.
+            self.everywhere = Some(path.to_owned());
+            self.single.clear();
+            return;
+        }
+        self.single.retain(|(id, _)| !monitors.contains(id));
+        let new = monitors.iter().map(|id| (id.clone(), path.to_owned()));
+        self.single.extend(new);
+    }
+
+    /// Takes a wallpaper that no longer exists off all monitors.
+    pub fn forget(&mut self, video: &Path) -> bool {
+        let gone = |path: &Path| {
+            let shown = resolve(path).map_or(path.to_owned(), |w| w.video);
+            normalized(&shown) == normalized(video)
+        };
+        let before = self.clone();
+        self.single.retain(|(_, path)| !gone(path));
+        if self.everywhere.as_deref().is_some_and(gone) {
+            self.everywhere = None;
+        }
+        *self != before
+    }
 }
 
-pub fn save_selection(path: &Path) -> std::io::Result<()> {
-    fs::write(config_file(), path.to_string_lossy().as_bytes())
-}
+// ---------------------------------------------------------------- Wallpapers on this PC
 
-fn theme_file() -> PathBuf {
-    env_dir("APPDATA").join("theme.txt")
-}
-
-/// Dark unless light mode was chosen.
-pub fn load_dark_mode() -> bool {
-    !fs::read_to_string(theme_file()).is_ok_and(|text| text.trim() == "light")
-}
-
-pub fn save_dark_mode(on: bool) -> std::io::Result<()> {
-    fs::write(theme_file(), if on { "dark" } else { "light" })
-}
-
-fn updates_file() -> PathBuf {
-    env_dir("APPDATA").join("updates.txt")
-}
-
-/// Updates are installed automatically unless this was switched off.
-pub fn load_auto_update() -> bool {
-    !fs::read_to_string(updates_file()).is_ok_and(|text| text.trim() == "manual")
-}
-
-pub fn save_auto_update(on: bool) -> std::io::Result<()> {
-    fs::write(updates_file(), if on { "automatic" } else { "manual" })
-}
-
-/// Holds the downloaded setup until the next search. Does not exist by itself.
-pub fn update_dir() -> PathBuf {
-    env_dir("LOCALAPPDATA").join("update")
-}
-
+#[derive(Clone, Debug, PartialEq)]
 pub struct Wallpaper {
     pub title: String,
     pub video: PathBuf,
+    /// Its number in the Steam Workshop.
+    pub workshop: Option<u64>,
+    pub bytes: u64,
+    pub added: SystemTime,
+}
+
+impl Wallpaper {
+    /// Identifies the wallpaper, no matter how its path is spelled.
+    pub fn key(&self) -> String {
+        normalized(&self.video)
+    }
 }
 
 /// The same file can arrive in different spellings: Steam reports its folder in lower case and with
@@ -131,22 +226,49 @@ pub fn normalized(path: &Path) -> String {
     path.to_string_lossy().to_lowercase().replace('/', "\\")
 }
 
+fn is_video(path: &Path) -> bool {
+    let ext = path.extension().and_then(|e| e.to_str());
+    ext.is_some_and(|e| VIDEO_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
 /// Resolves a video or a Wallpaper Engine folder to a playable file.
 pub fn resolve(path: &Path) -> Option<Wallpaper> {
-    if path.is_dir() {
+    let wallpaper = |title: Option<String>, video: PathBuf, workshop, added: &fs::Metadata| {
+        let meta = video.metadata().ok().filter(fs::Metadata::is_file)?;
+        let title = title.filter(|t| !t.trim().is_empty());
+        Some(Wallpaper {
+            title: title.unwrap_or_else(|| file_title(&video)),
+            video,
+            workshop,
+            bytes: meta.len(),
+            added: added.created().unwrap_or(SystemTime::UNIX_EPOCH),
+        })
+    };
+    let meta = path.metadata().ok()?;
+    if meta.is_dir() {
         let json = fs::read_to_string(path.join("project.json")).ok()?;
         if !json_string(&json, "type")?.eq_ignore_ascii_case("video") {
             return None;
         }
         let video = path.join(json_string(&json, "file")?);
-        let title = json_string(&json, "title").unwrap_or_else(|| file_title(&video));
-        return video.is_file().then_some(Wallpaper { title, video });
+        let id = path.file_name()?.to_str()?.parse().ok();
+        return wallpaper(json_string(&json, "title"), video, id, &meta);
     }
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    (path.is_file() && VIDEO_EXTENSIONS.contains(&ext.as_str())).then(|| Wallpaper {
-        title: file_title(path),
-        video: path.to_owned(),
-    })
+    if !is_video(path) {
+        return None;
+    }
+    // Selections remember the video itself, but its title is in the folder.
+    if path.parent()?.parent().is_some_and(is_workshop)
+        && let Some(found) = path.parent().and_then(resolve)
+        && normalized(&found.video) == normalized(path)
+    {
+        return Some(found);
+    }
+    wallpaper(None, path.to_owned(), None, &meta)
+}
+
+fn is_workshop(folder: &Path) -> bool {
+    normalized(folder).ends_with("\\workshop\\content\\431960")
 }
 
 fn file_title(path: &Path) -> String {
@@ -156,18 +278,18 @@ fn file_title(path: &Path) -> String {
         .into_owned()
 }
 
-/// All video wallpapers from all Steam libraries, sorted by title.
-pub fn workshop_videos() -> Vec<Wallpaper> {
-    let Some(steam) = steam_path() else {
-        return Vec::new();
-    };
-    let mut roots = vec![steam.clone()];
-    if let Ok(vdf) = fs::read_to_string(steam.join("steamapps/libraryfolders.vdf")) {
-        roots.extend(vdf_paths(&vdf));
-    }
+pub struct Library {
+    pub wallpapers: Vec<Wallpaper>,
+    /// Workshop wallpapers of other kinds, which FrameLite cannot play.
+    pub unsupported: usize,
+}
+
+/// Everything from all Steam libraries and the user's own videos, newest first.
+pub fn scan(settings: &Settings) -> Library {
     let mut seen = Vec::new();
-    let mut found = Vec::new();
-    for root in roots {
+    let mut wallpapers = Vec::new();
+    let mut unsupported = 0;
+    for root in steam_libraries() {
         let dir = root.join("steamapps/workshop/content/431960");
         // Steam often lists its own folder twice, spelled differently.
         let Ok(real) = fs::canonicalize(&dir) else {
@@ -178,11 +300,39 @@ pub fn workshop_videos() -> Vec<Wallpaper> {
         }
         seen.push(real);
         for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
-            found.extend(resolve(&entry.path()));
+            match resolve(&entry.path()) {
+                Some(w) if w.workshop.is_some_and(|id| settings.removed.contains(&id)) => {}
+                Some(w) => wallpapers.push(w),
+                None => unsupported += usize::from(entry.path().join("project.json").is_file()),
+            }
         }
     }
-    found.sort_by_key(|w| w.title.to_lowercase());
-    found
+    wallpapers.extend(settings.videos.iter().filter_map(|v| resolve(v)));
+    wallpapers.sort_by(|a, b| b.added.cmp(&a.added).then_with(|| a.title.cmp(&b.title)));
+    Library {
+        wallpapers,
+        unsupported,
+    }
+}
+
+/// Whether Steam still has files of this Workshop wallpaper.
+pub fn workshop_folder(id: u64) -> Option<PathBuf> {
+    let mut folders = steam_libraries()
+        .into_iter()
+        .map(|root| root.join(format!("steamapps/workshop/content/431960/{id}")));
+    folders.find(|f| f.is_dir())
+}
+
+/// The folders in which Steam installs games.
+pub fn steam_libraries() -> Vec<PathBuf> {
+    let Some(steam) = steam_path() else {
+        return Vec::new();
+    };
+    let mut roots = vec![steam.clone()];
+    if let Ok(vdf) = fs::read_to_string(steam.join("steamapps/libraryfolders.vdf")) {
+        roots.extend(vdf_paths(&vdf));
+    }
+    roots
 }
 
 fn steam_path() -> Option<PathBuf> {
@@ -218,6 +368,8 @@ fn vdf_paths(vdf: &str) -> Vec<PathBuf> {
         .map(|p| PathBuf::from(p.replace("\\\\", "\\")))
         .collect()
 }
+
+// ---------------------------------------------------------------- JSON
 
 /// Reads a text value from the top level. Deeper levels contain keys of the same name
 /// (`"type" : "color"`).
@@ -329,6 +481,29 @@ mod tests {
         assert_eq!(json_string(PROJECT, "c"), None);
         assert_eq!(json_string(PROJECT, "version"), None);
         assert_eq!(json_string("{ \"file\" : \"abge", "file"), None);
+    }
+
+    #[test]
+    fn selections_survive_saving_and_prefer_the_single_monitor() {
+        let all = ["a".to_owned(), "b".to_owned(), "c".to_owned()];
+        let mut s = Selection::default();
+        assert_eq!(s.for_monitor("a"), None);
+        s.set(Path::new("C:\\1.mp4"), &all, &all);
+        s.set(Path::new("C:\\2.mp4"), &all[1..2], &all);
+        s.set(Path::new("C:\\3.mp4"), &all[1..], &all);
+        assert_eq!(Selection::parse(&s.text()), s);
+        let shown =
+            |s: &Selection| ["a", "b", "c", "new"].map(|id| s.for_monitor(id).map(Path::to_owned));
+        let path = |n: u32| Some(PathBuf::from(format!("C:\\{n}.mp4")));
+        assert_eq!(shown(&s), [path(1), path(3), path(3), path(1)]);
+        assert!(s.forget(Path::new("c:/1.MP4")));
+        assert_eq!(shown(&s), [None, path(3), path(3), None]);
+        assert!(!s.forget(Path::new("c:/1.MP4")));
+        s.set(Path::new("C:\\2.mp4"), &all, &all);
+        assert_eq!(shown(&s), [path(2), path(2), path(2), path(2)]);
+        // Version 0.4.0 wrote one line without an end.
+        assert_eq!(Selection::parse("C:\\1.mp4").everywhere, path(1));
+        assert_eq!(Selection::parse(""), Selection::default());
     }
 
     #[test]

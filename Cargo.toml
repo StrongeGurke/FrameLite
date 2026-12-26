@@ -1,6 +1,6 @@
 [package]
 name = "frame-lite"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "Plays video wallpapers behind the desktop icons, using as little CPU and RAM as possible"
@@ -10,19 +10,24 @@ publish = false
 [dependencies]
 # Pinned on purpose: these are the last versions with ready-made import libraries. Newer ones need
 # a complete dlltool including an assembler on the GNU toolchain.
+# The macro for our one COM object refers to it by name.
+windows-core = "=0.59.0"
 windows-result = "=0.3.0"
 windows-strings = "=0.3.0"
 windows = { version = "=0.59.0", features = [
     "Foundation_Numerics",
     "Win32_Foundation",
+    "Win32_Graphics_CompositionSwapchain",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dwm",
-    "Win32_Graphics_CompositionSwapchain",
-    "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
     "Win32_Media_MediaFoundation",
     "Win32_Networking_WinHttp",
     "Win32_Security",
@@ -32,6 +37,8 @@ windows = { version = "=0.59.0", features = [
     "Win32_System_Console",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
     "Win32_System_Power",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
@@ -42,8 +49,11 @@ windows = { version = "=0.59.0", features = [
     "Win32_UI_Accessibility",
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input_Ime",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
