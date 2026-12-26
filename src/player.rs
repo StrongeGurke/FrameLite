@@ -437,7 +437,7 @@ pub struct Stage {
     _target: IDCompositionTarget,
     device: IDCompositionDevice,
     fit: Fit,
-    /// When the pictures that were faded over can go.
+    /// When the pictures that are covered by newer ones can go.
     settle_at: Option<Instant>,
 }
 
@@ -447,7 +447,7 @@ struct Screen {
     frame: IDCompositionVisual,
     /// The current picture and its size.
     image: Option<(IDCompositionVisual, (u32, u32))>,
-    /// The one before, while the current one fades in over it.
+    /// The one before, until the current one has certainly covered it.
     old: Option<IDCompositionVisual>,
 }
 
@@ -512,14 +512,14 @@ impl Stage {
                 }
                 let old = screen.image.take().map(|(old, _)| old);
                 screen.frame.AddVisual(&image, true, old.as_ref())?;
-                match (&effect, old) {
-                    (Some(effect), Some(old)) => {
+                if let Some(old) = old {
+                    if let Some(effect) = &effect {
                         image.SetEffect(effect)?;
-                        screen.old = Some(old);
-                        self.settle_at = Some(Instant::now() + FADE + Duration::from_millis(50));
                     }
-                    (_, Some(old)) => screen.frame.RemoveVisual(&old)?,
-                    _ => {}
+                    // Even without a fade the old picture has to stay for now: the new one is empty
+                    // until Windows displays its first frame, and the desktop would flash through.
+                    screen.old = Some(old);
+                    self.settle_at = Some(Instant::now() + FADE + Duration::from_millis(50));
                 }
                 screen.image = Some((image, (width, height)));
             }
@@ -541,7 +541,7 @@ impl Stage {
         }
     }
 
-    /// Removes what has been faded over, so Windows has less to compose. Says when to come back.
+    /// Removes the pictures that newer ones cover, so Windows has less to compose. Says when to come back.
     pub fn settle(&mut self) -> Option<Instant> {
         let at = self.settle_at?;
         if Instant::now() < at {
