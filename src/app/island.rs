@@ -126,7 +126,7 @@ impl App {
         }
         let names: Vec<&str> = PAGES.iter().map(|p| p.1).collect();
         let pages = ui.choice_width(&names, NAV_FONT, NAV_PAD);
-        let loading = !self.downloads.is_empty();
+        let loading = !self.downloads.is_empty() || !self.discover.downloads.is_empty();
         let extra = ui.spring(id("island", 2), if loading { 42.0 } else { 0.0 }, SMOOTH);
         let many = self.monitors.len() > 1;
         let (w, h, radius) = match mode {
@@ -256,18 +256,25 @@ impl App {
         ui.tip(search, here, "Search (Ctrl+F)");
         if extra > 1.0 {
             x += 42.0;
-            let done = self.downloads.values().sum::<f32>() / self.downloads.len().max(1) as f32;
+            let web = &self.discover.downloads;
+            let count = self.downloads.len() + web.len();
+            let sum = self.downloads.values().sum::<f32>() + web.values().sum::<f32>();
+            let done = sum / count.max(1) as f32;
             let old = ui.c.fade(extra / 42.0);
             let ring = id("island", 14);
             ui.hit(ring, R::around((x, middle), 34.0, 34.0), Kind::Button);
             ui.progress_ring(id("island", 15), (x, middle), 11.0, 2.5, Some(done), WHITE);
-            let text = match self.downloads.len() {
+            let text = match count {
                 1 => "Downloading 1 wallpaper".to_owned(),
                 n => format!("Downloading {n} wallpapers"),
             };
             ui.tip(ring, R::around((x, middle), 34.0, 34.0), &text);
             if ui.clicked(ring) {
-                self.go(Page::Workshop);
+                self.go(if self.downloads.is_empty() {
+                    Page::Discover
+                } else {
+                    Page::Workshop
+                });
             }
             ui.c.unfade(old);
         }
@@ -293,10 +300,10 @@ impl App {
                 self.island.searching = false;
             }
         }
-        let hint = if self.page == Page::Workshop {
-            "Search the Workshop"
-        } else {
-            "Search your library"
+        let hint = match self.page {
+            Page::Workshop => "Search the Workshop",
+            Page::Discover => self.discover.hint(),
+            _ => "Search your library",
         };
         let text = R::new(area.x + 50.0, area.y, area.w - 104.0, area.h);
         if ui.field(field, text, &mut self.search, hint) {
@@ -498,6 +505,7 @@ impl App {
     fn search_changed(&mut self) {
         match self.page {
             Page::Workshop => self.workshop.typed(self.now),
+            Page::Discover => self.discover.typed(self.now),
             _ => self.scroll_up = true,
         }
     }

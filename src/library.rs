@@ -7,6 +7,7 @@ use std::time::SystemTime;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
 use windows::core::{HSTRING, w};
 
+use crate::online;
 use crate::settings::Settings;
 
 /// Prepared videos may take up this much space; beyond that the oldest are deleted.
@@ -29,6 +30,11 @@ pub fn cache_dir() -> PathBuf {
     let dir = env_dir("LOCALAPPDATA").join("cache");
     let _ = fs::create_dir_all(&dir);
     dir
+}
+
+/// Holds yt-dlp and Deno once the user has asked for YouTube.
+pub fn tools_dir() -> PathBuf {
+    env_dir("LOCALAPPDATA").join("tools")
 }
 
 /// Holds the downloaded setup until the next search. Does not exist by itself.
@@ -271,11 +277,20 @@ fn is_workshop(folder: &Path) -> bool {
     normalized(folder).ends_with("\\workshop\\content\\431960")
 }
 
+/// Whether this video is one that FrameLite has downloaded from the web.
+pub fn is_download(path: &Path) -> bool {
+    let (Some(parent), Some(folder)) = (path.parent(), online::folder()) else {
+        return false;
+    };
+    normalized(parent) == normalized(folder)
+}
+
 fn file_title(path: &Path) -> String {
-    path.file_stem()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned()
+    let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    if is_download(path) {
+        return online::title_of(&name).to_owned();
+    }
+    name.into_owned()
 }
 
 pub struct Library {
@@ -307,7 +322,21 @@ pub fn scan(settings: &Settings) -> Library {
             }
         }
     }
-    wallpapers.extend(settings.videos.iter().filter_map(|v| resolve(v)));
+    let added = settings.videos.iter().filter(|v| !is_download(v));
+    wallpapers.extend(added.filter_map(|v| resolve(v)));
+    let downloads = online::folder().and_then(|folder| fs::read_dir(folder).ok());
+    let downloads = downloads.into_iter().flatten().flatten();
+    wallpapers.extend(downloads.filter_map(|entry| {
+        let path = entry.path();
+        // Unfinished downloads have other endings; yt-dlp keeps parts as `name.f137.mp4`.
+        let part = path.file_stem().and_then(|n| Path::new(n).extension());
+        let part = part.and_then(|e| e.to_str()).is_some_and(|e| {
+            e == "temp"
+                || e.strip_prefix('f')
+                    .is_some_and(|n| n.parse::<u32>().is_ok())
+        });
+        (!part && is_video(&path)).then(|| resolve(&path)).flatten()
+    }));
     wallpapers.sort_by(|a, b| b.added.cmp(&a.added).then_with(|| a.title.cmp(&b.title)));
     Library {
         wallpapers,

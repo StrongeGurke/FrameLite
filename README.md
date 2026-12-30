@@ -1,6 +1,7 @@
 # FrameLite
 
-Video wallpapers for Windows 11, with a library, the Steam Workshop and next to no CPU and memory.
+Video wallpapers for Windows 11, with a library, the Steam Workshop, downloads from the web and next to
+no CPU and memory.
 A replacement for Wallpaper Engine if you use video wallpapers. One file, under 1 MB.
 
 ## Install
@@ -26,6 +27,8 @@ behind the small ^ arrow). A right click on the icon has the most important comm
   window. Search, sort, mark favorites, delete.
 - **Workshop:** browse, search and filter the videos in the Workshop of Wallpaper Engine, subscribe,
   and set them as wallpaper.
+- **Discover:** download live wallpapers from [MotionBGs](https://motionbgs.com), videos from the
+  [NASA library](https://images.nasa.gov) and from YouTube. Click a picture to download it.
 - **Displays:** click a wallpaper to choose on which displays it plays.
 - **The island at the top** shows what is playing. Click the round picture to pause, skip or change the
   volume.
@@ -38,6 +41,27 @@ The Workshop belongs to Wallpaper Engine. To browse it, Steam has to be running,
 to be in your account and installed. It does not have to run. While FrameLite is connected, Steam shows
 your friends that you are using Wallpaper Engine. The connection ends when you close the window.
 Subscribing and deleting in FrameLite does the same as in Steam. Your own videos work without any of it.
+
+### Downloads
+
+Downloads are saved in `Videos\FrameLite` and appear in the library by themselves. Removing one there
+moves it to the recycle bin; uninstalling FrameLite keeps them all. Closing the window cancels a running
+download from MotionBGs or NASA.
+
+YouTube works through [yt-dlp](https://github.com/yt-dlp/yt-dlp), which needs
+[Deno](https://deno.com). Neither is part of FrameLite: **Set up** downloads both from their releases on
+GitHub (about 60 MB), checks their SHA-256 sums and keeps them in `%LOCALAPPDATA%\frame-lite\tools`.
+yt-dlp is renewed when it is older than a week.
+
+- Search shows short videos. You can also paste a link, including one from another site that yt-dlp
+  supports. Videos over an hour are refused.
+- Without [ffmpeg](https://ffmpeg.org) on your PATH, YouTube videos are saved without sound.
+- YouTube refuses downloads from some internet addresses, often those of VPNs, until you sign in.
+  FrameLite does not sign in for you.
+
+The videos belong to their creators; check the terms of a site before you use more than your own
+desktop. NASA's are mostly free to use, see its
+[media guidelines](https://www.nasa.gov/nasa-brand-center/images-and-media/).
 
 ### Command line
 
@@ -66,7 +90,8 @@ The search asks GitHub for the latest release of this repository and sends nothi
 beyond what every web request contains, such as your IP address. A download is only installed if its
 SHA-256 matches the one GitHub lists for the release.
 
-When automatic updates are off, FrameLite goes online only while you use the Workshop page.
+When automatic updates are off, FrameLite goes online only while you use the Workshop or Discover page.
+Discover asks the chosen site for your search words and pictures.
 
 ## Measurements
 

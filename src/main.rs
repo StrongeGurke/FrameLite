@@ -12,6 +12,7 @@ mod frames;
 mod library;
 mod menus;
 mod net;
+mod online;
 mod optimize;
 mod player;
 mod settings;
@@ -20,6 +21,7 @@ mod steam;
 mod tray;
 mod update;
 mod video;
+mod ytdlp;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
