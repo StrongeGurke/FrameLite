@@ -121,3 +121,15 @@ stay invisible there. The black bars beside a picture that is shown whole are a 
 - The tag must be `v1.2.3` and the file `frame-lite-setup.exe`. Drafts and pre-releases are ignored.
 
 **Not included yet:** scene, web and application wallpapers.
+
+## Downloads from the web (0.6)
+
+| Source | How | Why |
+| --- | --- | --- |
+| MotionBGs | Reads its pages (`online.rs`) | Made for wallpapers, H.264 in HD and 4K. No interface for programs, so a redesign of the site breaks it. |
+| NASA | Its public search interface | Stable, no key. |
+| YouTube | yt-dlp and Deno as separate programs (`ytdlp.rs`) | Writing this ourselves is hopeless. Downloaded on request, so the program stays under 1 MB. |
+
+Rejected: Pexels and Pixabay (need a key of each user), Internet Archive (very mixed quality).
+Downloads are plain files in `Videos\FrameLite`; the library scans the folder, so there is no list to
+keep in step. ffmpeg is used if present, but not fetched: only sound needs it.

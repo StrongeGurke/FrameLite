@@ -105,7 +105,7 @@ fn parse_release(json: &str) -> Option<Release> {
     })
 }
 
-fn sha256(data: &[u8]) -> Option<String> {
+pub fn sha256(data: &[u8]) -> Option<String> {
     let mut hash = [0; 32];
     // SAFETY: both buffers live through the call and have the right size.
     let status = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut hash) };

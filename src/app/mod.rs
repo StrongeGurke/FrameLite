@@ -3,6 +3,7 @@
 //! Runs in a process of its own that ends when the window is closed. It writes settings and
 //! selection to their files and tells the player to read them again.
 
+mod discover_page;
 mod draw;
 mod island;
 mod library_page;
@@ -30,11 +31,13 @@ use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::desktop::{self, Monitor};
 use crate::library::{self, Library, Selection, Wallpaper};
+use crate::online;
 use crate::settings::Settings;
 use crate::steam::{self, News, Request, Trouble};
 use crate::update::{self, Release};
 use crate::{WM_RELOAD, control_window, menus, player_status, spawn_self, tell_player, tray};
 
+use discover_page::Discover;
 use draw::{Align, BOLD, Color, Font, Picture, Pixels, R, REGULAR, SEMIBOLD};
 use island::{Island, Toast, Undo};
 use motion::ease_out;
@@ -75,6 +78,13 @@ pub enum Event {
     /// A new picture of the moving preview.
     Frame,
     Library(Library),
+    /// Results of a search on the web, with its number and page.
+    Found(u64, u32, Result<online::Found, String>),
+    /// How far a download from the web is, 0 to 1.
+    Progress(online::Video, f32),
+    Downloaded(online::Video, Result<PathBuf, String>),
+    /// yt-dlp and Deno are there, or why not.
+    Tools(Result<(), String>),
     Cache(u64),
     Steam(News),
     /// The newest release, if it is newer than this one.
@@ -152,12 +162,14 @@ fn open_link(link: &str) {
 enum Page {
     Library,
     Workshop,
+    Discover,
     Settings,
 }
 
-const PAGES: [(Page, &str); 3] = [
+const PAGES: [(Page, &str); 4] = [
     (Page::Library, "Library"),
     (Page::Workshop, "Workshop"),
+    (Page::Discover, "Discover"),
     (Page::Settings, "Settings"),
 ];
 
@@ -229,6 +241,7 @@ pub struct App {
     scroll_up: bool,
     island: Island,
     workshop: Workshop,
+    discover: Discover,
     sheet: Option<Sheet>,
 
     pictures: Pictures,
@@ -286,6 +299,7 @@ impl App {
             scroll_up: false,
             island: Island::default(),
             workshop: Workshop::default(),
+            discover: Discover::default(),
             sheet: None,
             arrived: Vec::new(),
             preview: None,
@@ -442,7 +456,7 @@ impl App {
                 Some(new) => {
                     let known = self.library.wallpapers.iter().any(|w| w.key() == new.key());
                     if !known {
-                        if new.workshop.is_none() {
+                        if new.workshop.is_none() && !library::is_download(&new.video) {
                             self.settings.videos.push(new.video.clone());
                         }
                         self.library.wallpapers.insert(0, new.clone());
@@ -501,6 +515,13 @@ impl App {
             self.settings.removed.push(id);
             self.ask_steam(Request::Unsubscribe(id));
             toast.below = "Unsubscribed in the Steam Workshop.".into();
+        } else if library::is_download(&wallpaper.video) {
+            if recycle(&wallpaper.video) {
+                toast.below = "The download is in the recycle bin.".into();
+            } else {
+                self.scan();
+                return self.failed("The file could not be deleted", "Is it still in use?");
+            }
         } else {
             let same = |v: &PathBuf| library::normalized(v) == key;
             self.settings.videos.retain(|v| !same(v));
@@ -872,6 +893,7 @@ impl App {
         if ui.m.take_key(VK_F5) {
             self.scan();
             self.workshop.restart();
+            self.discover.restart();
         }
         // The innermost thing closes first; the island does this for itself.
         if !self.island.is_open() && ui.m.pressed_key(VK_ESCAPE) {
@@ -921,6 +943,7 @@ impl Scene for App {
         match self.page {
             Page::Library => self.draw_library(ui),
             Page::Workshop => self.draw_workshop(ui),
+            Page::Discover => self.draw_discover(ui),
             Page::Settings => self.draw_settings(ui),
         }
         // What scrolls away disappears under the island.
@@ -1023,6 +1046,12 @@ impl Scene for App {
                     .wallpapers
                     .retain(|w| !w.workshop.is_some_and(|id| removed.contains(&id)));
             }
+            Event::Found(number, page, result) => {
+                self.discover.found(number, page, result);
+            }
+            Event::Progress(video, done) => self.discover.progress(&video, done),
+            Event::Downloaded(video, result) => self.downloaded(video, result),
+            Event::Tools(result) => self.tools_ready(result),
             Event::Cache(bytes) => self.cache = Some(bytes),
             Event::Steam(news) => self.news(news),
             Event::Release(result) => {
@@ -1088,6 +1117,26 @@ impl Grid {
     fn height(&self, count: usize) -> f32 {
         count.div_ceil(self.columns) as f32 * (self.card.1 + self.gap)
     }
+}
+
+/// Moves a file to the recycle bin.
+fn recycle(path: &Path) -> bool {
+    use windows::Win32::UI::Shell::*;
+    // The list of files ends with two zeros.
+    let mut from: Vec<u16> = path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .encode_utf16()
+        .collect();
+    from.extend([0, 0]);
+    let mut operation = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(from.as_ptr()),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16,
+        ..Default::default()
+    };
+    // SAFETY: the list outlives the call.
+    unsafe { SHFileOperationW(&mut operation) == 0 }
 }
 
 fn show_in_folder(path: &Path) {

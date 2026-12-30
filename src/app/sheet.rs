@@ -161,6 +161,8 @@ impl App {
                 facts.push(size_text(w.bytes));
                 let from = if w.workshop.is_some() {
                     "Steam Workshop"
+                } else if crate::library::is_download(&w.video) {
+                    "Downloaded"
                 } else {
                     "Your own video"
                 };
@@ -287,6 +289,8 @@ impl App {
             let old = ui.c.fade(asking);
             let text = if wallpaper.is_some_and(|w| w.workshop.is_some()) {
                 "Unsubscribe and delete the files?"
+            } else if wallpaper.is_some_and(|w| crate::library::is_download(&w.video)) {
+                "Move the download to the recycle bin?"
             } else {
                 "Remove it from the library? The file stays."
             };
