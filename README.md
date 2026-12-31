@@ -18,6 +18,19 @@ download and open the new setup once; your settings are kept.
 **Uninstall:** in FrameLite under Settings, or in Windows Settings → Apps → Installed apps. Your own
 videos and your Workshop library stay, everything else is removed.
 
+## Verifying downloads
+
+The program is not code-signed yet ([code signing policy](docs/CODE_SIGNING.md)). Releases built by the
+[release workflow](.github/workflows/release.yml) come with `SHA256SUMS.txt`, an SBOM and a provenance
+attestation, which you can check with the [GitHub CLI](https://cli.github.com):
+
+```
+gh attestation verify frame-lite-setup.exe --repo StrongeGurke/FrameLite
+```
+
+Releases up to 0.6.0 were uploaded by hand and have no attestation. An attestation is not a Windows
+publisher signature and does not affect the SmartScreen warning.
+
 ## Use
 
 Open FrameLite from the Start menu or by clicking the orange icon next to the clock (Windows may hide it

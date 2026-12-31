@@ -1,0 +1,158 @@
+# Push a tag like v1.2.3 that matches the version in Cargo.toml. This builds the setup and puts it into
+# a draft release with checksums, SBOM and provenance attestation. Write the notes and publish the draft;
+# installed copies only see published releases. A tag that already has a release is left alone.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+  # On main this only builds, and tries the code signing with the SignPath test policy once set up.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Runs the code of the repository and of every dependency, so it gets no key or token.
+  build:
+    runs-on: windows-latest
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check that tag and version match
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: grep -q "^version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: mingw-w64-x86_64-gcc
+      - run: rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --no-self-update
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked
+      # The setup is the same program under this name. Installed copies look for exactly this file.
+      - name: Name the setup
+        shell: bash
+        run: mkdir dist && cp target/release/frame-lite.exe dist/frame-lite-setup.exe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: unsigned
+          path: dist/frame-lite-setup.exe
+          if-no-files-found: error
+
+  # Code signing by SignPath Foundation, see docs/CODE_SIGNING.md. Skipped until the repository
+  # variable SIGNPATH_ORGANIZATION_ID exists. Once it does, a failed signing stops the release.
+  sign:
+    if: >-
+      vars.SIGNPATH_ORGANIZATION_ID != '' &&
+      (github.ref_type == 'tag' || github.ref == 'refs/heads/main')
+    needs: build
+    runs-on: windows-latest
+    environment: release
+    permissions:
+      contents: read
+      actions: read
+    env:
+      POLICY: ${{ github.ref_type == 'tag' && 'release-signing' || 'test-signing' }}
+    steps:
+      - uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'FrameLite' }}
+          signing-policy-slug: ${{ env.POLICY }}
+          artifact-configuration-slug: setup
+          github-artifact-id: ${{ needs.build.outputs.artifact-id }}
+          output-artifact-directory: signed
+          wait-for-completion-timeout-in-seconds: 3600
+      - name: Check the signature
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $s = Get-AuthenticodeSignature signed\frame-lite-setup.exe
+          "$($s.Status), $($s.SignerCertificate.Subject)"
+          if (-not $s.SignerCertificate -or $s.Status -in "NotSigned", "HashMismatch") { throw "Not signed properly" }
+          if ($env:POLICY -eq "release-signing" -and $s.Status -ne "Valid") { throw $s.StatusMessage }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed
+          path: signed/frame-lite-setup.exe
+          if-no-files-found: error
+
+  sbom:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          file: Cargo.lock
+          output-file: frame-lite.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom
+          path: frame-lite.spdx.json
+          if-no-files-found: error
+
+  # The only job that may write, and it runs no project code.
+  draft:
+    if: >-
+      !cancelled() && github.ref_type == 'tag' &&
+      needs.build.result == 'success' && needs.sbom.result == 'success' &&
+      (needs.sign.result == 'success' || needs.sign.result == 'skipped')
+    needs: [build, sign, sbom]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Only release what is on main
+        run: |
+          status=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq .status)
+          [ "$status" = behind ] || [ "$status" = identical ] || { echo "::error::$GITHUB_REF_NAME is not on main"; exit 1; }
+      - name: Leave an existing release alone
+        id: existing
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "::warning::$GITHUB_REF_NAME already has a release, nothing is changed."
+            echo "there=1" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ !steps.existing.outputs.there }}
+        with:
+          name: ${{ needs.sign.result == 'success' && 'signed' || 'unsigned' }}
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ !steps.existing.outputs.there }}
+        with:
+          name: sbom
+          path: dist
+      - name: Create checksums
+        if: ${{ !steps.existing.outputs.there }}
+        run: cd dist && sha256sum frame-lite-setup.exe > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: ${{ !steps.existing.outputs.there }}
+        with:
+          subject-path: |
+            dist/frame-lite-setup.exe
+            dist/SHA256SUMS.txt
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        if: ${{ !steps.existing.outputs.there }}
+        with:
+          subject-path: dist/frame-lite-setup.exe
+          sbom-path: dist/frame-lite.spdx.json
+      - name: Create the draft
+        if: ${{ !steps.existing.outputs.there }}
+        run: >-
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --draft --verify-tag
+          --title "FrameLite ${GITHUB_REF_NAME#v}" --generate-notes
